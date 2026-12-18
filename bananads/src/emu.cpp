@@ -1244,6 +1244,7 @@ bool Emu::load_rom(const std::string& path) {
         // render.edge_marking, render.fog: off leaves the effect out even where the game turns it on (outlines
         // round 3D models; distance fog)
         GengisRenderer3D::SetEffects(cfg_.flag("render.edge_marking", true), cfg_.flag("render.fog", true));
+        gengis_ = true;
 #ifdef BANANADS_2D
         if (banana2d) {
             nds_->SetRenderer(std::make_unique<GengisBananaRenderer>(*nds_, threads, defer, scale));
@@ -1541,6 +1542,35 @@ bool Emu::set_lazy_2d(bool on) {
     return false;
 #endif
 }
+
+bool Emu::set_draw_frame(bool on) {
+#ifdef BANANADS_2D
+    if (!banana_) return false;
+    banana_->SetDrawFrame(on);
+    return true;
+#else
+    (void)on;
+    return false;
+#endif
+}
+
+bool Emu::set_lazy_3d(bool on) {
+#if defined(BANANADS_2D) && defined(BANANADS_GENGIS)
+    if (!banana_ || !gengis_) return false;
+    GengisRenderer3D::LazyStart = on;
+    return true;
+#else
+    (void)on;
+    return false;
+#endif
+}
+
+bool Emu::capture_pending() const {
+    // (CaptureEnable is set from CaptureCnt's bit 31 at VCount 0 and cleared at 192: the bit covers a frame that
+    // is about to start capturing)
+    return nds_ && (nds_->GPU.CaptureEnable || (nds_->GPU.CaptureCnt & (1u << 31)));
+}
+
 bool Emu::frame_fence(uint32_t& fence) const {
 #ifdef BANANADS_2D
     return banana_ && banana_->FrameFence(fence);

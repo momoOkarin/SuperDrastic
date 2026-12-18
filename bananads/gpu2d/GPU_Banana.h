@@ -68,6 +68,10 @@ public:
     // the emulator's thread waits only for the frame before's jobs (the buffers the next frame writes); whoever reads
     // a frame's pictures waits for its fence first (FrameFence after run_frame; GetFramebuffers waits by itself).
     void SetLazyFrames(bool on) { Drain2D(); LazyFrames = on; }
+    // kms.ff_draw: the next frame is drawn (true) or run with its lines and sprites left alone (false:
+    // fast-forward's frames in between; the 2D thread has nothing to do, GPU's dirty sets keep what changed and
+    // the next drawn frame's first line brings the engines' copies up to date). Between frames
+    void SetDrawFrame(bool on) { DrawFrame = on; }
     // kms.grid_cpu (GPU2D_Banana.h BananaSetGrid4): changed with the 2D thread drained, between frames
     // (render.2d_out_skip: every slot's rows were written with the old grid: all drawn again)
     void SetGrid4(const unsigned char (*lut)[256]) { Drain2D(); BananaSetGrid4(lut); Recalc16(); OutputTouchedAll(); }
@@ -298,6 +302,7 @@ private:
     ProducerLine PLine;
     ConsumerLine CLine;
     bool LazyFrames = false;
+    bool DrawFrame = true;   // kms.ff_draw: this frame's lines and sprites are drawn
     u32 FenceCur = 0, FencePrev = 0;  // Head at the last two frames' ends (render.2d_lazy)
     u32 Kicked = 0;             // Head at the last wakeup
     std::mutex M;

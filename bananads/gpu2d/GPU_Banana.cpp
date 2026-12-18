@@ -1304,6 +1304,12 @@ static const u16* DisplaySource(melonDS::GPU& gpu, u32 line)
 
 void BananaRenderer::DrawScanline(u32 line)
 {
+    // kms.ff_draw: a frame that isn't drawn: no snapshot, no copy log, no job. The engines' copies of VRAM,
+    // palettes and OAM keep what they had and GPU's dirty sets keep what changed; the next drawn frame's first
+    // line derives them all at once. Nothing is pending here: every scanline that prepared a merged job is
+    // followed by its sprite line in the same HBlank
+    if (!DrawFrame)
+        return;
     if (!Thread2D)
     {
         DrawScanlineInPlace(line);
@@ -1518,6 +1524,10 @@ void BananaRenderer::DrawScanlineInPlace(u32 line)
 
 void BananaRenderer::DrawSprites(u32 line)
 {
+    // kms.ff_draw: a frame that isn't drawn, but the sprite line of the next frame's line 0 is still prepared:
+    // it is drawn from the memory as it is at this frame's end, whichever frame is the next one drawn
+    if (!DrawFrame && line != 0)
+        return;
     if (!Thread2D)
     {
         SoftRenderer::DrawSprites(line);
@@ -2155,10 +2165,15 @@ void BananaRenderer::SwapBuffers()
         Drain2D();  // the frame's lines are all in the back buffer (or SetOutput's)
         FencePrev = FenceCur = LocalHead;
     }
-    Front[0] = Out[0];
-    Front[1] = Out[1];
-    Front16 = Out16;
-    SoftRenderer::SwapBuffers();
+    // kms.ff_draw: a frame that wasn't drawn doesn't become the front one: the last drawn frame stays what
+    // GetFramebuffers, a savestate's picture and a copied frame read
+    if (DrawFrame)
+    {
+        Front[0] = Out[0];
+        Front[1] = Out[1];
+        Front16 = Out16;
+        SoftRenderer::SwapBuffers();
+    }
 }
 
 void BananaRenderer::Reset()

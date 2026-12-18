@@ -66,6 +66,9 @@ public:
     void RenderBin(unsigned b, uint32_t* dst);
     static int Stats;  // render.gengis_stats: a [gengis-stats] line every N rendered frames (0: off)
     static int Nice;  // sched.gengis_nice: the workers' nice value (0: the default)
+    // kms.ff_draw: while fast-forwarding, a frame's picture is started when a line asks for it (the next frame's
+    // first line) instead of at its own line 215, so a frame that isn't drawn costs no 3D at all
+    static bool LazyStart;
     // render.gengis_ab (a device measurement aid, default off): a list of modes the renderer cycles through every
     // render.gengis_ab_secs seconds, logged as "[gengis] ab mode N" (the kms.stats windows between two such lines ran
     // in that mode): N >= 1 render threads take part, 0 = no rasterization (the 3D layer keeps its last frame: wrong
@@ -96,7 +99,8 @@ public:
     // render.3d_wait2d: GetQuarter's row without waiting for its bin (when QuarterRows holds), the render that will
     // draw it, and a wait for that render's bin of a line, for the 2D thread (the bin drawn by then, or a later
     // render's: those go into the other buffer). The emulator's thread then waits for the frame only at VBlank.
-    const melonDS::u32* QuarterRow(int line, int q) const {
+    const melonDS::u32* QuarterRow(int line, int q) {
+        if (Pending) StartPending();  // (kms.ff_draw: this frame's picture, drawn when its first line asks for it)
         if (line >= GX_H) line = GX_H - 1;
         if (Scale_ >= 3) return Out + (Scale_ * line + q / Scale_) * Scale_ * GX_W + (q % Scale_) * GX_W;  // (3x, 4x: 9, 16)
         return Scale_ == 2 ? Out + (2 * line + (q >> 1)) * 2 * GX_W + (q & 1) * GX_W : Out + line * GX_W;
@@ -161,6 +165,9 @@ private:
     std::atomic<unsigned> Done[8 * GX_NBINS];   // (up to 8 units a frame bin: render.gengis_units=3)
     std::atomic<int> Converted{2};  // the frame's conversion: 0 to do, 1 being done, 2 done
     unsigned Gen = 0;
+    void StartPending();  // the frame RenderFrame() announced: converted and drawn from the memory as it is now
+    bool Pending = false;  // kms.ff_draw: RenderFrame() announced a picture nothing has asked for yet
+    bool Skipped = false;  // ...and one was dropped: the next picture is drawn even when GPU3D calls it identical
     std::mutex M;
     std::condition_variable Wake, WakeLate, BinDone, ConvDone;  // WakeLate: the render threads past Active (render.gengis_wake)
      // ConvDone: the frame's conversion finished (a waiter blocks, no spin)
