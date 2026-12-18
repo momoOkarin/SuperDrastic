@@ -66,6 +66,7 @@
 
 #include "Platform.h"
 #include "cpugov.h"
+#include "ffdraw.h"
 #include "ffspeed.h"
 #include "frontend.h"
 #ifdef BANANADS_GENGIS
@@ -331,6 +332,7 @@ struct Display {
     Trace* tr(int s) { return trace.empty() ? nullptr : &trace[seq[s] % trace.size()]; }
     // statistics (kms.stats, the governor)
     std::atomic<long> made{0}, dropped{0}, shown{0};
+    std::atomic<long> undrawn{0};   // kms.ff_draw: frames emulated without drawing (fast-forward)
     long repeats = 0;
     long long last_flip = 0;
 
@@ -2031,6 +2033,19 @@ int run_kms(Emu& emu, const Config& cfg) {
         dp.close();
         return 1;
     }
+    // kms.ff_draw (refresh|half|every): which frames fast-forward draws (src/ffdraw.h): only the frame about to be
+    // shown, at most one a refresh (the default), one every two refreshes, or every frame as before. It needs the
+    // Banana 2D engine (and Gengis for the 3D); with another renderer every frame is drawn
+    const FfDraw ff_draw_mode = ff_draw_of(cfg.str("kms.ff_draw", "refresh"));
+    const long long ff_draw_us = ff_draw_every_us(ff_draw_mode, dp.period_us);
+    const bool ff_draw_can = ff_draw_mode != FfDraw::Every && emu.set_draw_frame(true);
+    const bool ff_lazy_3d = ff_draw_can && emu.set_lazy_3d(false);
+    if (ff_draw_can) {
+        Log(LogLevel::Info, "[kms] ff_draw: fast-forward draws %s%s\n",
+            ff_draw_mode == FfDraw::Half ? "one frame every two refreshes" : "one frame a refresh",
+            ff_lazy_3d ? "" : " (the 3D picture of every frame is still drawn: not Gengis)");
+    } else if (ff_draw_mode != FfDraw::Every)
+        Log(LogLevel::Info, "[kms] ff_draw: not with this renderer: every frame is drawn\n");
     if (lowlat) {
         dp.lowlat = true;
         if (long m = cfg.num("kms.lowlat_margin_us", 0); m > 0) dp.margin_us = dp.margin_base = (double)m;
@@ -2298,6 +2313,8 @@ int run_kms(Emu& emu, const Config& cfg) {
         if (pace_display) emu.set_audio_rate(48000.0 * dp.period_us * 1000.0 / 16715180.0);
         Pacer pace(feed, period);
         int touched = -1, ff = 0;
+        long long ff_last_draw = 0;  // kms.ff_draw: when the last frame was drawn (0: none yet)
+        bool ff_force = false;       // ...and that the next one must be drawn (a savestate, a format change, the menu)
         long long ff_frame_us = 0;  // kms.ff_sound: the last frame's start while fast-forwarding
         double ff_ema = 0.0;        // ... and the speed its frames run at (1: 60 a second), smoothed
         long emu_frames = 0;
@@ -2341,11 +2358,13 @@ int run_kms(Emu& emu, const Config& cfg) {
                 pcv.wait(l, [&] { return !pause_req.load() || !run.load(); });
                 paused = false;
                 aim = 0;  // (kms.lowlat: aimed again from now, not from before the menu)
+                ff_force = true;  // (kms.ff_draw: the frame after the menu is drawn)
                 continue;
             }
             // F + R / F + L: a pop-up once the state is written or read, as the menu's own say it
             if (int s = in_save.exchange(0)) {
                 cpugov_boost(3000);
+                ff_force = true;  // (kms.ff_draw: the frame after a savestate is drawn; its picture is the last drawn one)
                 char l1[64];
                 if (emu.save_state(s)) snprintf(l1, sizeof l1, "Saved to slot %d", s);
                 else snprintf(l1, sizeof l1, "Couldn't save");
@@ -2353,6 +2372,7 @@ int run_kms(Emu& emu, const Config& cfg) {
             }
             if (int s = in_load.exchange(0)) {
                 cpugov_boost(3000);
+                ff_force = true;  // (kms.ff_draw: the loaded state's frame is drawn)
                 char l1[64], l2[64];
                 if (emu.load_state(s)) {
                     snprintf(l1, sizeof l1, "Loaded slot %d", s);
@@ -2367,6 +2387,7 @@ int run_kms(Emu& emu, const Config& cfg) {
                 ff = f;
                 ff_frame_us = 0, ff_ema = 0.0;
                 pace.set_speed(ff ? ff : 1);  // (Max: 99 times as often, i.e. no wait at all in practice)
+                if (ff_lazy_3d) emu.set_lazy_3d(ff != 0);  // (kms.ff_draw: 3D frames start when a line asks for them)
 #ifdef BANANADS_ALSA
                 // (muted first when fast-forward starts: the sound thread never sees the speed on before the mute)
                 if (ff) {
@@ -2384,6 +2405,7 @@ int run_kms(Emu& emu, const Config& cfg) {
                 for (const KmsPress& p : script) {
                     if (emu_frames >= p.at && emu_frames < p.at + p.len) keys |= p.keys;
                     if (p.save && emu_frames == p.at) {
+                        ff_force = true;  // (kms.ff_draw)
                         const bool ok = emu.save_state(p.save);
                         Log(LogLevel::Info, "[kms] kms.input: frame %ld state %s slot %d\n", emu_frames, ok ? "saved to" : "NOT saved to", p.save);
                     }
@@ -2405,6 +2427,7 @@ int run_kms(Emu& emu, const Config& cfg) {
             }
             if (const int g = dp.grid_req.exchange(-1); g >= 0) {
                 grid_now = emu.set_grid4(g ? dp.grid_lut : nullptr) && g && melonDS::BananaGrid4On();
+                ff_force = true;  // (kms.ff_draw: the frame with the new grid is drawn)
                 Log(LogLevel::Info, "[kms] grid in the 2D engine: %s\n", grid_now ? "on (its NEON writers checked against the tables)" :
                     g ? "NOT on (check failed): the GPU pass draws it" : "off");
             }
@@ -2419,11 +2442,9 @@ int run_kms(Emu& emu, const Config& cfg) {
                     asked16 = false;
                 }
                 on16 = emu.set_rgb565(asked16);
+                ff_force = true;  // (kms.ff_draw: the frame in the new format is drawn)
                 Log(LogLevel::Info, "[kms] rgb565: %s\n", on16 ? "on" : asked16 ? "NOT on (the 2D engine can't here): 32-bit" : "off (a shader)");
             }
-            const int s = dp.take();
-            dp.gridded[s] = grid_now;
-            dp.is16[s] = on16;
             const auto work0 = std::chrono::steady_clock::now();  // (cpugov.tail: the frame's work, to its publish)
             const long long t_start = now_us();
 #ifdef BANANADS_ALSA
@@ -2442,6 +2463,30 @@ int run_kms(Emu& emu, const Config& cfg) {
                 ff_frame_us = t_start;
             }
 #endif
+            // kms.ff_draw: fast-forward draws only the frame that is about to be shown (src/ffdraw.h). A frame is
+            // always drawn when something reads its picture back: the first one, a savestate, the menu, a format
+            // change, and while the game has a display capture running or armed
+            const bool draw = !ff_draw_can || ff_draw_frame(ff_draw_mode, ff != 0, t_start, ff_last_draw, ff_draw_us,
+                                                          ff_force, emu.capture_pending());
+            if (!draw) {
+                // emulated with its 2D lines and its 3D picture left alone, and nothing published: the panels keep
+                // the last drawn frame until the next one. The sound, the saves, the achievements and the
+                // companion see the frame as they always do
+                emu.set_draw_frame(false);
+                emu_frames++;
+                emu.run_frame();
+                emu.set_draw_frame(true);
+                ra_frame();
+                companion_frame((uint64_t)emu_frames);
+                dp.undrawn++;
+                pace.wait();
+                continue;
+            }
+            ff_last_draw = t_start;
+            ff_force = false;
+            const int s = dp.take();
+            dp.gridded[s] = grid_now;
+            dp.is16[s] = on16;
             bool ahead = ra_n && !ff && t_start >= ra_off_until && emu_frames > 60 && emu.runahead_ok();
             if (ahead && ra_plain * (1 + ra_n) + ra_snap > dp.period_us * 0.00085) {
                 // (predicted not to fit: not tried; looked at again in 2 s)
@@ -2689,7 +2734,7 @@ int run_kms(Emu& emu, const Config& cfg) {
         }
     };
     std::vector<pollfd> pfd;
-    long shown_mark = 0, made_mark = 0, drop_mark = 0, rep_mark = 0;
+    long shown_mark = 0, made_mark = 0, drop_mark = 0, rep_mark = 0, undrawn_mark = 0;
     long long since = now_us();
     long fps_mark = 0, swaps_mark = 0;
     long long fps_since = since;
@@ -2740,7 +2785,7 @@ int run_kms(Emu& emu, const Config& cfg) {
             }
         }
         dp.commit_next();
-        feed.frames = dp.made.load();
+        feed.frames = dp.made.load() + dp.undrawn.load();   // (kms.ff_draw: the frames emulated, drawn or not)
         feed.repeats = dp.repeats;  // (cpugov.repeats; flipped() counts them on this thread)
 
         for (size_t i = 2; i < 2 + devs.size(); i++) {
@@ -2869,7 +2914,7 @@ int run_kms(Emu& emu, const Config& cfg) {
         // the FPS counter (kms.fps, or the menu's; always while fast-forwarding): the frames emulated a second, twice
         // a second
         if (const long long t = now_us(); t - fps_since >= 500000) {
-            const long m = dp.made.load(), g = emu.swaps3d();
+            const long m = dp.made.load() + dp.undrawn.load(), g = emu.swaps3d();
             if (g_opts.fps || g_ff.load()) {
                 bmenu_fps((int)((m - fps_mark) * 10000000LL / (t - fps_since)), g_ff.load());
                 // the game's own frames (#37): with no 3D in this half second, the emulator's rate is the game's
@@ -2909,9 +2954,12 @@ int run_kms(Emu& emu, const Config& cfg) {
                 Lock l(dp.mu);
                 rep = dp.repeats;
             }
+            const long undrawn = dp.undrawn - undrawn_mark, emulated = dp.made - made_mark + undrawn;
             Log(LogLevel::Info, "[kms] %ld frames shown in %.2f s (%.2f/s), %.2f emulated/s: %ld refreshes without a new frame, %ld dropped\n",
-                s - shown_mark, sec, (s - shown_mark) / sec, (dp.made - made_mark) / sec, rep - rep_mark,
+                s - shown_mark, sec, (s - shown_mark) / sec, emulated / sec, rep - rep_mark,
                 dp.dropped - drop_mark);
+            if (undrawn) Log(LogLevel::Info, "[kms] ff_draw: %ld of those %ld frames were not drawn\n", undrawn, emulated);
+            undrawn_mark = dp.undrawn;
             if (dp.shader_n)
                 Log(LogLevel::Info, "[kms] shader: %.1f ms a frame on average, %.1f at most\n",
                     dp.shader_us / 1000.0 / dp.shader_n, dp.shader_max_us / 1000.0);

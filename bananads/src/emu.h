@@ -80,6 +80,15 @@ public:
     // thread after it returns. frame_fence() right after run_frame(), then wait_frame(fence) (any thread) before
     // reading the pictures drawn into draw_into's buffers; false: nothing to wait for
     bool set_lazy_2d(bool on);
+    // kms.ff_draw: fast-forward draws only the frame about to be shown. set_draw_frame(false) runs a frame without
+    // drawing its 2D lines (the next drawn frame brings the engines' copies up to date); set_lazy_3d(true) starts
+    // a 3D frame only when a line asks for it, so a frame that isn't drawn costs no 3D at all. False: this
+    // renderer can't (melonDS's own 2D renderer draws every frame). Between frames, emulator's thread
+    bool set_draw_frame(bool on);
+    bool set_lazy_3d(bool on);
+    // a display capture is running or armed: the game reads the frame's lines back into its VRAM, so every frame
+    // has to be drawn
+    bool capture_pending() const;
     // kms.grid_cpu: the LCD grid table for the Banana 2D engine's 4x output (null: off); between frames, emulator's thread
     bool set_grid4(const unsigned char (*lut)[256]);
     // kms.rgb565: draw_into's buffers take RGB565 pixels (rows of 2 bytes) from the next frame on; true when they will
@@ -186,6 +195,7 @@ private:
     bool local_ = false;
     int scale_ = 1;
     melonDS::BananaRenderer* banana_ = nullptr;  // the renderer, when it's the Banana 2D engine's
+    bool gengis_ = false;  // the 3D renderer is Gengis (render.renderer=gengis)
     std::unique_ptr<uint8_t[]> save_copy_;
     uint32_t save_len_ = 0;
     uint64_t save_dirty_us_ = 0;  // when the game last wrote its save; 0 = written out

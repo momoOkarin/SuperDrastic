@@ -79,6 +79,8 @@ GengisRenderer3D::~GengisRenderer3D() {
 
 void GengisRenderer3D::Reset() {
     WaitAll();
+    Pending = false;  // (kms.ff_draw: a picture nothing asked for; what it was to be drawn from is gone)
+    Skipped = true;   // (the next one is drawn whatever GPU3D says)
     Textures.clear();
     Stale.clear();
     StaleBytes = 0;
@@ -490,6 +492,7 @@ int GengisRenderer3D::TexInval = 1;
 int GengisRenderer3D::Zva = 1;
 int GengisRenderer3D::Trim = 1;
 int GengisRenderer3D::Reuse = 1;
+bool GengisRenderer3D::LazyStart = false;
 
 
 void GengisRenderer3D::RenderBin(unsigned b, uint32_t* dst) {   // (b: a work unit, a frame bin unless Sub > 1)
@@ -676,6 +679,24 @@ void GengisRenderer3D::WaitAll() {
 
 void GengisRenderer3D::RenderFrame() {
     if (Stats) StFrames++;
+    if (LazyStart) {
+        // kms.ff_draw (fast-forward): this frame's picture belongs to the next frame's lines. It is drawn when
+        // one of them asks for it (StartPending), from the memory as it is then, and dropped when the next frame
+        // comes and none did. A dropped picture leaves GPU3D's identical-frame short cut comparing with a frame
+        // that was never drawn: the next one is drawn whatever it says
+        if (Pending) Skipped = true;
+        Pending = true;
+        return;
+    }
+    if (Pending) Skipped = true;  // (a picture nothing asked for, replaced by this one)
+    StartPending();
+}
+
+// The frame RenderFrame() announced: its polygons and textures converted and its bins drawn, from the memory as
+// it is now. RenderFrame() itself, or (kms.ff_draw) the first line of the frame the picture belongs to. The
+// emulator's thread, before VBlank (GPU3D::VBlank swaps the polygon lists and latches the next frame's registers)
+void GengisRenderer3D::StartPending() {
+    Pending = false;
     const uint64_t w0 = Stats ? MonoNs() : 0;
     WaitAll();  // the last frame's bins read VRAM and the polygons: done before either changes
     if (Stats) StWaitNs += MonoNs() - w0;
@@ -725,7 +746,8 @@ void GengisRenderer3D::RenderFrame() {
             Platform::Log(Platform::LogLevel::Info, "[gengis] optab mode %d\n", m);
         }
     }
-    if (!(textureChanged || texPalChanged) && GPU3D.RenderFrameIdentical) return;  // the lines are the last frame's
+    if (!Skipped && !(textureChanged || texPalChanged) && GPU3D.RenderFrameIdentical) return;  // the lines are the last frame's
+    Skipped = false;
     if (textureChanged || texPalChanged) {
         if (TexInval && Textures.size() < 4096) InvalidateTextures(textureDirty.Data, texPalDirty.Data, textureChanged, texPalChanged);
         else Textures.clear();  // (render.gengis_texinval keeps unused decodes while their VRAM stays: bounded here)
@@ -760,6 +782,7 @@ void GengisRenderer3D::RenderFrame() {
 // render.gengis_vbwait=0 (default at 3x and 4x) waits here for the conversion alone (doing it when no render thread
 // has started it), and the bins may run on until the next frame's start at line 215 (or the 2D thread's row waits)
 void GengisRenderer3D::FinishRendering() {
+    if (Pending) return;  // kms.ff_draw: this frame's picture was never asked for: nothing was started to wait for
     if (!VbConvOnly) { WaitAll(); return; }
     while (Converted.load(std::memory_order_acquire) != 2) {
         if (Converted.load(std::memory_order_acquire) == 0 && RenderOne(true)) continue;   // (converts, then draws one)
@@ -796,6 +819,7 @@ const u32* GengisRenderer3D::GetQuarter(int line, int q) {
         memset(sc, 0, sizeof Scrolled[0]);
         return sc;
     }
+    if (Pending) StartPending();  // (kms.ff_draw: this frame's picture, drawn when its first line asks for it)
     if (line < GX_H) WaitBin((unsigned)line / (GX_BL / Sub));  // (the same bin at 2x: 2 * GX_BL rows a bin)
     else line = GX_H - 1;
     const u32* raw = QuarterRow(line, q);  // (line < GX_H here)

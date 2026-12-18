@@ -315,6 +315,11 @@ add_executable(bananads-pacephase-test tests/pacephase_test.cpp)
 target_include_directories(bananads-pacephase-test PRIVATE src)
 add_test(NAME pacephase COMMAND bananads-pacephase-test)
 
+# Which frames fast-forward draws (src/ffdraw.h, kms.ff_draw).
+add_executable(bananads-ffdraw-test tests/ffdraw_test.cpp)
+target_include_directories(bananads-ffdraw-test PRIVATE src)
+add_test(NAME ffdraw COMMAND bananads-ffdraw-test)
+
 # The companion overlay's presenter against a painter made with bovl.c (tests/compoverlay_test.cpp).
 add_executable(bananads-compoverlay-test tests/compoverlay_test.cpp src/compoverlay.cpp src/third_party/bcomp/bovl.c)
 target_include_directories(bananads-compoverlay-test PRIVATE src)
