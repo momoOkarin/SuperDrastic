@@ -31,6 +31,12 @@ void alsa_ui_load(Alsa* a, int id, const int16_t* pcm, int frames, int rate, int
 void alsa_ui_play(Alsa* a, int id);
 void alsa_stop(Alsa* a);
 void alsa_mute(Alsa* a, bool on);
+// fast-forward's speed as the frontend runs it (0 off; 2, 3, 4 or 99: as fast as it goes): with the sound on
+// (kms.ff_sound, the default), the game's audio plays on, sped up but at its own pitch (audio.stretch, the default)
+void alsa_ff(Alsa* a, int speed);
+// the speed the game really runs at while fast-forwarding, as the frontend measures it every frame (1: 60 frames a
+// second); 0 while none is measured yet
+void alsa_ff_rate(Alsa* a, double speed);
 // (kms.lowlat_trace) the sound thread's backlog (stereo frames queued ahead of ALSA, the stretch's included) and tempo x 1000
 extern std::atomic<int> g_audio_backlog, g_audio_tempo;  // the game's sound faded out (fast-forward: sped-up sound is chopped noise), or back
 #endif

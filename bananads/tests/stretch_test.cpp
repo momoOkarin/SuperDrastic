@@ -1,7 +1,9 @@
 // The sound thread's time stretch (src/stretch.cpp): at a tempo of 1 it plays the input back unchanged; below 1 the
-// sound gets longer but keeps its pitch (a 440 Hz tone stays 440 Hz), with no jumps where the windows join.
+// sound gets longer and above 1 shorter (fast-forward), both keeping the pitch (a 440 Hz tone stays 440 Hz) with no
+// jumps where the windows join.
 #include <cmath>
 #include <cstdio>
+#include <functional>
 #include <vector>
 
 #include "stretch.h"
@@ -29,7 +31,8 @@ static std::vector<int16_t> tone(int frames, double hz, double amp, double hz2 =
 }
 
 // fed like the sound thread: 800 frames a game frame in, 256 a chunk out, at the given tempo
-static std::vector<int16_t> run(Stretch& st, const std::vector<int16_t>& in, double (*tempo)(size_t out_frames)) {
+static std::vector<int16_t> run(Stretch& st, const std::vector<int16_t>& in,
+                               const std::function<double(size_t)>& tempo) {
     std::vector<int16_t> out;
     int16_t buf[512];
     const int frames = (int)(in.size() / 2);
@@ -89,6 +92,28 @@ int main() {
         const double f1 = freq(out, 2000, 29000), f2 = freq(out, 31000, 69000), f3 = freq(out, 71000, out.size() / 2);
         const int step = max_step(out, Stretch::kWin);
         printf("tempo 1/0.8/1: %.1f %.1f %.1f Hz, largest step %d\n", f1, f2, f3, step);
+        CHECK(std::fabs(f1 - 523.25) < 2.5 && std::fabs(f2 - 523.25) < 2.5 && std::fabs(f3 - 523.25) < 2.5);
+        CHECK(step <= 720);
+    }
+    for (const double t : {2.0, 3.0, 4.0, 12.0}) {  // fast-forward: shorter, same pitch, smooth
+        Stretch st;
+        const auto in = tone(frames, 440, 9000);
+        const auto out = run(st, in, [t](size_t) { return t; });
+        const double len = (double)(out.size() / 2) / frames, f = freq(out, 2000, out.size() / 2);
+        const int step = max_step(out, Stretch::kWin);
+        printf("tempo %.2f: length x%.3f, %.1f Hz, largest step %d (a 440 Hz tone's own: %d)\n", t, len, f, step,
+               (int)(9000 * 2 * M_PI * 440 / 48000) + 1);
+        CHECK(std::fabs(len - 1 / t) < 0.03);
+        CHECK(std::fabs(f - 440) < 2.5);
+        CHECK(step <= 600);
+    }
+    {  // fast-forward on and off: tempo 1, 3, 1; the pitch stays 523.25 Hz through both changes
+        Stretch st;
+        const auto in = tone(frames, 523.25, 9000);
+        const auto out = run(st, in, [](size_t o) { return o < 12000 ? 1.0 : o < 36000 ? 3.0 : 1.0; });
+        const double f1 = freq(out, 2000, 11000), f2 = freq(out, 13000, 35000), f3 = freq(out, 38000, out.size() / 2);
+        const int step = max_step(out, Stretch::kWin);
+        printf("tempo 1/3/1: %.1f %.1f %.1f Hz, largest step %d\n", f1, f2, f3, step);
         CHECK(std::fabs(f1 - 523.25) < 2.5 && std::fabs(f2 - 523.25) < 2.5 && std::fabs(f3 - 523.25) < 2.5);
         CHECK(step <= 720);
     }

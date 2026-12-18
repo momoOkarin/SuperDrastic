@@ -1447,6 +1447,54 @@ static uint32_t pad_bit(int code) {
 }
 static bool is_hotkey(int code) { return code == BTN_MODE || code == KEY_F1; }
 
+// input.<button> (docs/SETTINGS.md): what each of the pad's buttons does in a game, a DS button (0-11: the bit of
+// emu.h's Key*) or one of BananaDS's own jobs. F + a button, HOME and the menu's own keys never change, so no setting
+// can leave you without a way into the menu or out of the game.
+enum { PAD_MENU = 100, PAD_SWAP, PAD_SAVE, PAD_LOAD, PAD_FF, PAD_FFHOLD, PAD_SHOT, PAD_BLOW, PAD_NONE };
+enum { P_A, P_B, P_X, P_Y, P_L, P_R, P_START, P_SELECT, P_UP, P_DOWN, P_LEFT, P_RIGHT, P_L2, P_R2, P_L3, P_R3, P_COUNT };
+static const char* const pad_ds_names[12] = {"a", "b", "select", "start", "right", "left", "up", "down", "r", "l", "x", "y"};
+static const char* const pad_job_names[] = {"menu", "swap", "save", "load", "ff", "ffhold", "screenshot", "blow", "none"};
+static const struct { const char* name; int code, kb, def; } pad_buttons[P_COUNT] = {
+    {"a", BTN_EAST, KEY_ENTER, 0}, {"b", BTN_SOUTH, KEY_BACKSPACE, 1}, {"x", BTN_NORTH, KEY_X, 10},
+    {"y", BTN_WEST, KEY_Y, 11}, {"l", BTN_TL, KEY_PAGEUP, 9}, {"r", BTN_TR, KEY_PAGEDOWN, 8},
+    {"start", BTN_START, KEY_S, 3}, {"select", BTN_SELECT, KEY_TAB, 2}, {"up", BTN_DPAD_UP, KEY_UP, 6},
+    {"down", BTN_DPAD_DOWN, KEY_DOWN, 7}, {"left", BTN_DPAD_LEFT, KEY_LEFT, 5}, {"right", BTN_DPAD_RIGHT, KEY_RIGHT, 4},
+    {"l2", BTN_TL2, 0, PAD_SWAP}, {"r2", BTN_TR2, 0, PAD_FF}, {"l3", BTN_THUMBL, 0, PAD_BLOW}, {"r3", BTN_THUMBR, 0, PAD_NONE}};  // (the RG DS Plus has no R3)
+static int g_pad[P_COUNT];  // each button's job (pad_init)
+static int pad_index(int code) {
+    for (int i = 0; i < P_COUNT; i++)
+        if (code == pad_buttons[i].code || (pad_buttons[i].kb && code == pad_buttons[i].kb)) return i;
+    return -1;
+}
+static int pad_parse(const std::string& v) {
+    for (int i = 0; i < 12; i++) if (v == pad_ds_names[i]) return i;
+    for (int i = 0; i < (int)(sizeof pad_job_names / sizeof *pad_job_names); i++) if (v == pad_job_names[i]) return PAD_MENU + i;
+    return -1;
+}
+static void pad_init(const Config& cfg) {
+    for (int i = 0; i < P_COUNT; i++) {
+        g_pad[i] = pad_buttons[i].def;
+        const std::string v = cfg.str(std::string("input.") + pad_buttons[i].name, "");
+        if (v.empty()) continue;
+        const int t = pad_parse(v);
+        if (t < 0) { Log(LogLevel::Warn, "[input] input.%s = %s: not a button or a job, left as it was\n", pad_buttons[i].name, v.c_str()); continue; }
+        g_pad[i] = t;
+        if (t != pad_buttons[i].def) Log(LogLevel::Info, "[input] %s: %s\n", pad_buttons[i].name, v.c_str());
+    }
+}
+// the left stick as the d-pad: past half its throw radially, split into eight 45-degree octants (tan 22.5 deg ~
+// 41/100), so a circular gate's diagonals (cos 45 deg ~ 71%, or a stick whose left reach is shorter than its right)
+// never fall short of a per-axis threshold and turn into Up or Down alone
+static uint32_t stick_dpad(int64_t x, int64_t y, int64_t half) {
+    const int64_t t = half / 2;
+    if (x * x + y * y < t * t) return 0;
+    const int64_t ax = std::abs(x), ay = std::abs(y);
+    uint32_t b = 0;
+    if (ax * 100 >= ay * 41) b |= x < 0 ? KeyLeft : KeyRight;
+    if (ay * 100 >= ax * 41) b |= y < 0 ? KeyUp : KeyDown;
+    return b;
+}
+
 static std::vector<InputDev> open_inputs(const std::string& touch_name) {
     std::vector<InputDev> devs;
     DIR* d = opendir("/dev/input");
@@ -1490,8 +1538,13 @@ static std::vector<InputDev> open_inputs(const std::string& touch_name) {
             // (and the lid's hall sensor, SW_LID: the DS's lid; HOME, BTN_Z on an adc-keys device of its own: the menu)
             bool any = bit(abs, ABS_HAT0X) || bit(keys, KEY_VOLUMEUP) || bit(sw, SW_LID) || bit(keys, BTN_Z);
             if (bit(abs, ABS_X) && bit(abs, ABS_Y)) {
-                input_absinfo ax{};
+                input_absinfo ax{}, ay{};
                 ioctl(fd, EVIOCGABS(ABS_X), &ax);
+                ioctl(fd, EVIOCGABS(ABS_Y), &ay);
+                dv.minx = (ax.minimum + ax.maximum) / 2;
+                dv.miny = (ay.minimum + ay.maximum) / 2;
+                dv.x = ax.value - dv.minx;
+                dv.y = ay.value - dv.miny;
                 dv.stick = (ax.maximum - ax.minimum) / 2;
                 any = any || dv.stick > 0;
             }
@@ -1572,7 +1625,7 @@ static int menu_key(int code) {
         default: return -1;
     }
 }
-static bool is_menu_button(int code) { return code == BTN_THUMBL || code == KEY_F2; }
+static bool is_menu_button(int code) { return code == KEY_F2; }  // (L3: input.l3 = menu)
 // the menu's Hotkeys page: the buttons the input loop below reads (keep the two together), and bananad's volume keys
 // kms.input: scripted presses by emulated frame (a benchmark's input that is the same at every speed and scale, so
 // two runs emulate the same frames: their sound compares bit for bit). headless.input's syntax: "<frame>:<keys>[:<frames
@@ -1618,13 +1671,28 @@ static std::vector<KmsPress> kms_parse_input(std::string spec) {
 static bool g_quit_saves = true;  // resume.on_quit: F + START saves the spot
 static int mh_hotkey(void*, int i, const char** keys, const char** what) {
     static const char* const k[][2] = {
-        {"F / L3 / HOME", "This menu"}, {"F + R", "Save state (slot 1)"}, {"F + L", "Load state (slot 1)"},
-        {"R2", "Fast-forward (held)"}, {"F + X", "Fast-forward on / off"}, {"F + L2", "Screenshot"},
+        {"F / HOME", "This menu"}, {"F + R", "Save state (slot 1)"}, {"F + L", "Load state (slot 1)"},
+        {"F + X", "Fast-forward on / off"}, {"F + L2", "Screenshot"},
         {"F + SELECT", "Swap the screens"}, {"F + START", nullptr}, {"VOL + / -", "Volume"}, {"F + VOL + / -", "Brightness"}};
-    if (i < 0 || i >= (int)(sizeof k / sizeof k[0])) return 0;
-    *keys = k[i][0];
-    *what = k[i][1] ? k[i][1] : g_quit_saves ? "Save your spot and quit" : "Quit";
-    return 1;
+    const int n = (int)(sizeof k / sizeof k[0]);
+    if (i < 0) return 0;
+    if (i < n) {
+        *keys = k[i][0];
+        *what = k[i][1] ? k[i][1] : g_quit_saves ? "Save your spot and quit" : "Quit";
+        return 1;
+    }
+    // then the buttons with a job of BananaDS's (input.<button>), as many as the page has room for
+    static const char* const label[P_COUNT] = {"A", "B", "X", "Y", "L", "R", "START", "SELECT", "UP", "DOWN", "LEFT",
+                                               "RIGHT", "L2", "R2", "L3", "R3"};
+    static const char* const job[] = {"This menu", "Swap the screens", "Save state (slot 1)", "Load state (slot 1)",
+                                      "Fast-forward on / off", "Fast-forward (held)", "Screenshot", "Blow on the mic (held)"};
+    for (int b = 0, at = n; b < P_COUNT; b++)
+        if (g_pad[b] >= PAD_MENU && g_pad[b] < PAD_NONE && at++ == i) {
+            *keys = label[b];
+            *what = job[g_pad[b] - PAD_MENU];
+            return 1;
+        }
+    return 0;
 }
 
 static int mh_canvas(void* c, int panel, uint32_t** px, int* pitch, int* w, int* h) {
@@ -1668,6 +1736,11 @@ static int mh_poll(void* c, bmenu_ev* out) {
                             }
                             d.was = d.down;
                         }
+                        continue;
+                    }
+                    if (x.type == EV_ABS && d.stick > 0 && (x.code == ABS_X || x.code == ABS_Y)) {
+                        if (x.code == ABS_X) d.x = x.value - d.minx;
+                        else d.y = x.value - d.miny;
                         continue;
                     }
                     if (x.type == EV_ABS && (x.code == ABS_HAT0X || x.code == ABS_HAT0Y)) {
@@ -1811,7 +1884,7 @@ struct MenuOpts {
     int shader = 0;
     bool edge = true, fog = true;
     bool fps = false;  // kms.fps: the FPS counter
-    int ff_speed = 2;  // kms.ff_speed: fast-forward's speed when the hotkey turns it on (2, 3 or 99, Max)
+    int ff_speed = 2;  // kms.ff_speed: fast-forward's speed when the hotkey turns it on (2, 3, 4 or 99, Max)
 };
 static MenuOpts g_opts;
 static void opts_init(const Config& cfg, Display& dp) {
@@ -1833,8 +1906,9 @@ static void opts_init(const Config& cfg, Display& dp) {
     o.fog = cfg.flag("render.fog", true);
     o.fps = cfg.flag("kms.fps", false);
     o.ff_speed = ff_speed_of(cfg.str("kms.ff_speed", "2"));  // (ffspeed.h: "max" too, as save_opt writes it)
+    pad_init(cfg);
 }
-static const int ff_speeds[4] = {0, 2, 3, 99};  // the menu's Fast-forward values: Off, 2x, 3x, Max
+static const int ff_speeds[5] = {0, 2, 3, 4, 99};  // the menu's Fast-forward values: Off, 2x, 3x, 4x, Max
 static void save_opt(const char* key, const std::string& v) {
     const char* data = getenv("BANANADS_DATA");
     set_kv(std::string(data && *data ? data : "/data/bananads") + "/bananads.conf", key, v, " = ");
@@ -1847,17 +1921,17 @@ static const char* mh_opt_label(void*, int i) {
     static const char* const l[4] = {"Shader", "3D effects", "FPS counter", "Fast-forward"};
     return i >= 0 && i < 4 ? l[i] : "?";
 }
-static int mh_opt_values(void*, int i) { return i == 0 ? (int)g_opts.shaders.size() : i == 2 ? 2 : 4; }
+static int mh_opt_values(void*, int i) { return i == 0 ? (int)g_opts.shaders.size() : i == 2 ? 2 : 5; }
 static const char* mh_opt_value_name(void*, int i, int v) {
     if (i == 0) return v >= 0 && v < (int)g_opts.shaders.size() ? shader_label(g_opts.shaders[v]) : "?";
     if (i == 1) return v == 0 ? "Edge + fog" : v == 1 ? "Edge only" : v == 2 ? "Fog only" : "Off";
-    if (i == 3) return v == 1 ? "2x" : v == 2 ? "3x" : v == 3 ? "Max" : "Off";
+    if (i == 3) return v == 1 ? "2x" : v == 2 ? "3x" : v == 3 ? "4x" : v == 4 ? "Max" : "Off";
     return v ? "On" : "Off";
 }
 static int mh_opt_get(void*, int i) {
     if (i == 3) {
         const int f = g_ff.load();
-        return f == 2 ? 1 : f == 3 ? 2 : f ? 3 : 0;
+        return f == 2 ? 1 : f == 3 ? 2 : f == 4 ? 3 : f ? 4 : 0;
     }
     if (i == 1) return g_opts.edge ? (g_opts.fog ? 0 : 1) : (g_opts.fog ? 2 : 3);
     return i == 0 ? g_opts.shader : g_opts.fps;
@@ -1878,11 +1952,11 @@ static void mh_opt_set(void* c, int i, int v) {
         g_opts.fps = v != 0;
         save_opt("kms.fps", v ? "on" : "off");
     } else if (i == 3) {
-        if (v < 0 || v > 3) return;
+        if (v < 0 || v > 4) return;
         g_ff = ff_speeds[v];  // (on for this game only; the speed is kept for the hotkey)
         if (v) {
             g_opts.ff_speed = ff_speeds[v];
-            save_opt("kms.ff_speed", v == 3 ? "max" : std::to_string(ff_speeds[v]));
+            save_opt("kms.ff_speed", v == 4 ? "max" : std::to_string(ff_speeds[v]));
         }
     } else if (i == 1) {
         if (v < 0 || v > 3) return;
@@ -2055,7 +2129,7 @@ int run_kms(Emu& emu, const Config& cfg) {
     std::atomic<int> in_touch{-1};  // y << 16 | x, -1 released
     std::atomic<int> in_save{0}, in_load{0};
     std::atomic<bool> run{true};
-    // the in-game menu (kms.menu, on): L3 pauses the game at its next frame and opens it on both panels
+    // the in-game menu (kms.menu, on): F or HOME pauses the game at its next frame and opens it on both panels
     const bool menu_on = cfg.flag("kms.menu", true);
     std::mutex pm;
     std::condition_variable pcv;
@@ -2224,13 +2298,17 @@ int run_kms(Emu& emu, const Config& cfg) {
         if (pace_display) emu.set_audio_rate(48000.0 * dp.period_us * 1000.0 / 16715180.0);
         Pacer pace(feed, period);
         int touched = -1, ff = 0;
+        long long ff_frame_us = 0;  // kms.ff_sound: the last frame's start while fast-forwarding
+        double ff_ema = 0.0;        // ... and the speed its frames run at (1: 60 a second), smoothed
         long emu_frames = 0;
         long pl_moves = 0;   // kms.pace_phase: times the schedule was moved
         const std::vector<KmsPress> script = kms_parse_input(cfg.str("kms.input", ""));
         long script_end = 0;
         for (const KmsPress& p : script) script_end = std::max(script_end, p.at + p.len);
         if (!script.empty()) Log(LogLevel::Info, "[kms] kms.input: %zu presses, to frame %ld\n", script.size(), script_end);
-        const bool ff_mute = cfg.flag("kms.ff_mute", true);
+        // kms.ff_sound (on): fast-forward plays the game's sound, sped up at its own pitch. kms.ff_mute (old, off)
+        // still silences it where a bananads.conf sets it
+        const bool ff_mute = cfg.flag("kms.ff_mute", !cfg.flag("kms.ff_sound", true));
         // kms.lowlat: the deadline the next frame aims at (0: none yet), and kms.lowlat_pad_us on top of the frames'
         // measured times (decaying maxima, Display::emu_us and pres_us)
         long long aim = 0;
@@ -2287,11 +2365,19 @@ int run_kms(Emu& emu, const Config& cfg) {
             }
             if (const int f = g_ff.load(std::memory_order_relaxed); f != ff) {
                 ff = f;
+                ff_frame_us = 0, ff_ema = 0.0;
                 pace.set_speed(ff ? ff : 1);  // (Max: 99 times as often, i.e. no wait at all in practice)
 #ifdef BANANADS_ALSA
-                alsa_mute(snd, ff && ff_mute);  // kms.ff_mute (on): no chopped sound while fast-forwarding
+                // (muted first when fast-forward starts: the sound thread never sees the speed on before the mute)
+                if (ff) {
+                    alsa_mute(snd, ff_mute);  // kms.ff_mute (on): silent as before
+                    alsa_ff(snd, ff);         // else the sound plays on, sped up at its own pitch (kms.ff_sound)
+                } else {
+                    alsa_ff(snd, 0);
+                    alsa_mute(snd, false);
+                }
 #endif
-                Log(LogLevel::Info, "[kms] fast-forward %s\n", ff ? (ff == 99 ? "max" : ff == 2 ? "2x" : "3x") : "off");
+                Log(LogLevel::Info, "[kms] fast-forward %s\n", ff ? (ff == 99 ? "max" : ff == 2 ? "2x" : ff == 3 ? "3x" : "4x") : "off");
             }
             if (!script.empty() && emu_frames <= script_end) {
                 uint32_t keys = 0;
@@ -2340,6 +2426,22 @@ int run_kms(Emu& emu, const Config& cfg) {
             dp.is16[s] = on16;
             const auto work0 = std::chrono::steady_clock::now();  // (cpugov.tail: the frame's work, to its publish)
             const long long t_start = now_us();
+#ifdef BANANADS_ALSA
+            if (ff) {
+                // kms.ff_sound: the speed the emulator's frames run at, for the sound thread's time stretch (frames a
+                // second against the DS's 60; the panel-paced 60.002 is 1.00003). Smoothed over about 6 frames, so
+                // one late frame (a savestate, a slow scene) barely moves it.
+                if (ff_frame_us) {
+                    const double dt = (t_start - ff_frame_us) * 1e-6;
+                    if (dt > 0.0005 && dt < 0.1) {
+                        const double inst = std::clamp(1.0 / (dt * 60.0), 0.25, 12.0);
+                        ff_ema = ff_ema > 0.0 ? ff_ema + 0.15 * (inst - ff_ema) : inst;
+                        alsa_ff_rate(snd, ff_ema);
+                    }
+                }
+                ff_frame_us = t_start;
+            }
+#endif
             bool ahead = ra_n && !ff && t_start >= ra_off_until && emu_frames > 60 && emu.runahead_ok();
             if (ahead && ra_plain * (1 + ra_n) + ra_snap > dp.period_us * 0.00085) {
                 // (predicted not to fit: not tried; looked at again in 2 s)
@@ -2501,11 +2603,12 @@ int run_kms(Emu& emu, const Config& cfg) {
     ev.version = 3;
     ev.page_flip_handler2 = on_flip;  // one event per CRTC: a frame is on screen once both panels' have come
     uint32_t keys = 0;
-    bool ff_held = false;  // fast-forward from R2 held down (off again when it's let go)
+    bool ff_held = false;  // fast-forward from a button held down (input.<button> = ffhold; off again when it's let go)
     bool hot = false, menu_down = false;
     bool hot_used = false;      // a button went down while F was held (F + something, not F alone)
     bool home_down = false, home_used = false;  // HOME held, and a key (a volume key: a modifier) pressed meanwhile
     uint32_t stick_keys = 0;    // the d-pad directions the left stick holds
+    uint32_t pad_down = 0;      // the pad's buttons held (P_*), each doing its input.<button> job
     // the menu: the game paused at its next frame, the flips in flight done, then the menu until it closes; the
     // game's frame back on both panels, no button left held for the game, the game running again
     const long menu_test = cfg.num("kms.menu_test", 0);  // (tests: the menu opens 3 s in, on page menu_test - 1)
@@ -2532,6 +2635,8 @@ int run_kms(Emu& emu, const Config& cfg) {
         dp.show_game();
         dp.icon_plane_menu(false);
         keys = 0;
+        stick_keys = 0;
+        pad_down = 0;
         hot = false;
         home_down = false;
         menu_down = false;
@@ -2550,6 +2655,38 @@ int run_kms(Emu& emu, const Config& cfg) {
             pause_req = false;
         }
         pcv.notify_all();
+    };
+    // a pad button pressed or let go (P_*): the DS's buttons it stands for, or its job (input.<button>, pad_init)
+    auto pad_set = [&](int p, bool down) {
+        if (((pad_down >> p) & 1) == (down ? 1u : 0u)) return;
+        pad_down ^= 1u << p;
+        const int t = g_pad[p];
+        if (t < 12) {
+            keys = 0;
+            for (int q = 0; q < P_COUNT; q++)
+                if ((pad_down >> q & 1) && g_pad[q] < 12) keys |= 1u << g_pad[q];
+            return;
+        }
+        switch (t) {
+            case PAD_MENU:  // (opens on release: nothing of it reaches the game)
+                if (!menu_on) break;
+                if (down) menu_down = true;
+                else if (menu_down) { menu_down = false; open_menu(0); }
+                break;
+            case PAD_SWAP: if (down) swap_toggle(dp, mh.rom); break;
+            case PAD_SAVE: if (down) in_save = 1; break;
+            case PAD_LOAD: if (down) in_load = 1; break;
+            case PAD_FF: if (down) ff_toggle(); break;
+            case PAD_FFHOLD:  // held: fast-forward while it's down, at the F + X toggle's speed
+                if (down && !g_ff.load()) { g_ff = g_opts.ff_speed; ff_held = true; }
+                else if (!down && ff_held) { g_ff = 0; ff_held = false; }
+                break;
+            case PAD_SHOT: if (down) dp.shot = true; break;
+            // held: the game hears a blow on the mic (the menu's Blow, mic on or off) until it's let go, as
+            // SuperDrastic's blow key (a minute at most)
+            case PAD_BLOW: mh.emu->mic().blow(down ? 60000 : 0); break;
+            default: break;
+        }
     };
     std::vector<pollfd> pfd;
     long shown_mark = 0, made_mark = 0, drop_mark = 0, rep_mark = 0;
@@ -2662,18 +2799,18 @@ int run_kms(Emu& emu, const Config& cfg) {
                         continue;
                     }
                     if (x.type == EV_ABS && d.stick > 0 && (x.code == ABS_X || x.code == ABS_Y)) {
-                        // the left stick as the d-pad: past 60% of its throw (its own bits: the d-pad keeps its own)
-                        const int t = d.stick * 3 / 5;
-                        if (x.code == ABS_X)
-                            stick_keys = (stick_keys & ~(KeyLeft | KeyRight)) | (x.value < -t ? KeyLeft : x.value > t ? KeyRight : 0);
-                        else
-                            stick_keys = (stick_keys & ~(KeyUp | KeyDown)) | (x.value < -t ? KeyUp : x.value > t ? KeyDown : 0);
+                        if (x.code == ABS_X) d.x = x.value - d.minx;
+                        else d.y = x.value - d.miny;
+                        stick_keys = stick_dpad(d.x, d.y, d.stick);
                         continue;
                     }
-                    if (x.type == EV_ABS && x.code == ABS_HAT0X)
-                        keys = (keys & ~(KeyLeft | KeyRight)) | (x.value < 0 ? KeyLeft : x.value > 0 ? KeyRight : 0);
-                    else if (x.type == EV_ABS && x.code == ABS_HAT0Y)
-                        keys = (keys & ~(KeyUp | KeyDown)) | (x.value < 0 ? KeyUp : x.value > 0 ? KeyDown : 0);
+                    if (x.type == EV_ABS && x.code == ABS_HAT0X) {
+                        pad_set(P_LEFT, x.value < 0);
+                        pad_set(P_RIGHT, x.value > 0);
+                    } else if (x.type == EV_ABS && x.code == ABS_HAT0Y) {
+                        pad_set(P_UP, x.value < 0);
+                        pad_set(P_DOWN, x.value > 0);
+                    }
                     // the lid (a shut lid when the game started counts from the next close: its first event is the open)
                     if (x.type == EV_SW && x.code == SW_LID) {
                         in_lid = x.value != 0;
@@ -2681,7 +2818,7 @@ int run_kms(Emu& emu, const Config& cfg) {
                     }
                     if (x.type != EV_KEY || x.value == 2) continue;
                     if (home_down && x.value && x.code != BTN_Z) home_used = true;  // HOME + something: not HOME alone
-                    if (x.code == BTN_Z) {  // HOME: the menu, on release (whatever F and L3 do), when let go on its own
+                    if (x.code == BTN_Z) {  // HOME: the menu, on release (whatever F and the pad's buttons do), when let go on its own
                         if (x.value) { home_down = true; home_used = false; continue; }
                         if (home_down && !home_used && menu_on) open_menu(0);
                         home_down = false;
@@ -2696,20 +2833,6 @@ int run_kms(Emu& emu, const Config& cfg) {
                         }
                         continue;
                     }
-                    if (x.code == BTN_TL2) {  // F + L2: a screenshot (L2 alone: nothing, the DS has none)
-                        if (hot && x.value) dp.shot = true;
-                        continue;
-                    }
-                    if (x.code == BTN_TR2) {  // R2 held: fast-forward while it's down, at the F + X toggle's speed
-                        if (x.value && !g_ff.load()) {
-                            g_ff = g_opts.ff_speed;
-                            ff_held = true;
-                        } else if (!x.value && ff_held) {
-                            g_ff = 0;
-                            ff_held = false;
-                        }
-                        continue;
-                    }
                     if (is_hotkey(x.code)) {
                         // F pressed and let go on its own opens the menu, as SuperDrastic's does; F + a button is a
                         // hotkey and opens nothing
@@ -2721,16 +2844,18 @@ int run_kms(Emu& emu, const Config& cfg) {
                         continue;
                     }
                     if (x.code == KEY_ESC && x.value) g_quit = true;
-                    const uint32_t b = pad_bit(x.code);
-                    if (hot && x.value && b) {  // F + a button: BananaDS's own, not the game's
-                        if (b == KeyStart) g_quit = true;
-                        else if (b == KeySelect) swap_toggle(dp, mh.rom);
-                        else if (b == KeyR) in_save = 1;
-                        else if (b == KeyL) in_load = 1;
-                        else if (b == KeyX) ff_toggle();
+                    const int p = pad_index(x.code);
+                    if (p < 0) continue;
+                    if (hot && x.value) {  // F + a button: BananaDS's own, not the game's (by the button, whatever its job)
+                        if (p == P_START) g_quit = true;
+                        else if (p == P_SELECT) swap_toggle(dp, mh.rom);
+                        else if (p == P_R) in_save = 1;
+                        else if (p == P_L) in_load = 1;
+                        else if (p == P_X) ff_toggle();
+                        else if (p == P_L2) dp.shot = true;
                         continue;
                     }
-                    keys = x.value ? keys | b : keys & ~b;
+                    pad_set(p, x.value != 0);
                 }
             }
         }

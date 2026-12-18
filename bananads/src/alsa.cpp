@@ -33,6 +33,8 @@ struct Alsa {
     Emu* emu;
     std::atomic<bool> run{true};
     std::atomic<bool> mute{false};  // alsa_mute: the game's sound faded to silence (the menu's sounds still play)
+    std::atomic<int> ff{0};         // alsa_ff: fast-forward's speed (0 off; 2, 3, 4 or 99: as fast as it goes)
+    std::atomic<int> ff_milli{0};   // alsa_ff_rate: the speed the frontend runs the game at, x1000 (0: not measured yet)
     std::thread out, in;
     std::string out_dev, in_dev;
     unsigned latency_us;
@@ -103,6 +105,8 @@ static void out_thread(Alsa* a) {
     const int chunk = 256;  // SuperDrastic's pump chunk
     std::vector<int16_t> buf(chunk * 2);
     int16_t last[2] = {0, 0};
+    int held_frames = 0;
+    const int hold_limit = 48000 * 40 / 1000;  // keep bridging short gaps for up to 40 ms
     int since_check = 0;
     float gain = 1.f;
     // The rate servo (#12). The game makes 800 samples a frame; below full speed it makes fewer than ALSA plays, the
@@ -126,6 +130,23 @@ static void out_thread(Alsa* a) {
     int64_t win_us = 0;
     long win_made = 0;
     int win_spu = 0;
+    // Fast-forward with sound (kms.ff_sound, the frontend's alsa_ff): the sound plays on, sped up but at its own pitch.
+    // With audio.stretch (on) the resampler stays at 1, and the time stretch's tempo follows the speed the frontend
+    // measures every frame (alsa_ff_rate: the frames it runs a second against the DS's 60), snapped to a fixed speed
+    // (2x, 3x, 4x) when close and otherwise nudged by the backlog: nearly empty slows it down, overfull speeds it up,
+    // and a small proportional term in between keeps it at the target, so the sound comes back at the usual latency
+    // when fast-forward ends. Max follows whatever speed the game runs at. With audio.stretch off the old way: the
+    // resampler's skew is multiplied by the speed measured from the samples the SPU made over 40 ms windows (ff_ratio),
+    // so the pitch follows it. Off or muted: ff_ratio 1, tempo 1, nothing else changes.
+    double ff_ratio = 1.0;     // audio.stretch off: the speed multiplied into the resampler's skew (1: off)
+    double ff_pitch = 1.0;     // audio.stretch off: the speed the last window measured, smoothed
+    double ff_eff = 1.0;       // audio.stretch off: the skew in effect during the measuring window
+    double ff_last_max = 3.0;  // audio.stretch off: the speed Max last ran at here
+    double ff_avg = -1.0;      // audio.stretch on: the backlog, smoothed (~6 chunks), for the proportional term
+    int64_t ff_t0 = 0;
+    int ff_made = 0, ff_spu0 = 0, ff_val = 0;
+    bool ff_playing = false, ff_locked = false;
+    const int64_t kFfWindowUs = 40000;  // 40 ms: 4-10 frames at fast-forward, enough for its speed to show
     bool was_muted = false, refill = false;  // (refill: fast-forward's queue dropped, silent until primed again)
     bool primed = false;  // the buffer filled to its target once since the sound started (or came back from a pause)
     bool ever_primed = false;
@@ -178,8 +199,63 @@ static void out_thread(Alsa* a) {
         }
         was_muted = muted;
         if (refill && primed) refill = false;
-        int backlog = a->servo || a->stats ? a->emu->audio_backlog() : 0;
+        const int64_t now = mono_us();
+        const int ff_speed = a->ff.load(std::memory_order_relaxed);
+        const int ff_measured = a->ff_milli.load(std::memory_order_relaxed);
+        const bool ff_play = ff_speed != 0 && !muted;  // fast-forward with sound
+        if (ff_play && (!ff_playing || ff_speed != ff_val)) {
+            // 2x/3x/4x are what the pacer runs at when the CPU keeps up; Max starts from what it last ran at here
+            if (a->stretch) {
+                integ = 0.0, rate = 1.0, tempo = 1.0;  // (pitch kept: the tempo takes over once a speed is measured)
+                ff_avg = -1.0;
+            } else {
+                ff_ratio = ff_pitch = ff_speed == 99 ? std::clamp(ff_last_max, 1.0, 8.0) : (double)ff_speed;
+                ff_eff = skew * ff_ratio;
+            }
+            ff_t0 = 0, ff_made = 0, ff_locked = false;
+        } else if (!ff_play && ff_playing) {
+            // fast-forward over (or muted): the game's own sound again; what the stretch still holds plays out
+            ff_ratio = ff_pitch = ff_eff = 1.0;
+            if (a->stretch) integ = 0.0, rate = 1.0, tempo = 1.0, speed = 1.0, win_us = 0;
+            ff_avg = -1.0;
+            ff_t0 = 0, ff_locked = false;
+        }
+        ff_playing = ff_play;
+        ff_val = ff_play ? ff_speed : 0;
+        int backlog = a->servo || a->stats || ff_play ? a->emu->audio_backlog() : 0;
         const int spu_backlog = backlog;
+        if (ff_play && !a->stretch) {
+            // audio.stretch off: the speed the game really runs at, the samples the SPU made in the window (pulled
+            // out plus its ring's growth), turned back into emulated samples by the skew they were made with,
+            // against 48000 a second
+            if (!ff_t0) {
+                ff_t0 = now, ff_spu0 = spu_backlog, ff_made = 0, ff_eff = skew * ff_ratio;
+            } else if (now - ff_t0 >= kFfWindowUs) {
+                const double dt = (double)(now - ff_t0) * 1e-6;
+                const int produced = ff_made + (spu_backlog - ff_spu0);
+                if (produced > 64) {  // (none made: paused in the menu or a load; keep the speed we had)
+                    const double s = std::clamp((double)produced * ff_eff / (48000.0 * dt), 1.0, 12.0);
+                    if (!ff_locked) ff_pitch = s, ff_locked = true;
+                    else {
+                        const double d = std::fabs(s - ff_pitch);
+                        ff_pitch += (s - ff_pitch) * (d > 0.15 * ff_pitch ? 0.7 : d > 0.05 * ff_pitch ? 0.6 : 0.25);
+                    }
+                    ff_pitch = std::clamp(ff_pitch, 1.0, 12.0);
+                    if (ff_speed == 99) ff_last_max = ff_pitch;
+                    ff_ratio = ff_pitch;
+                }
+                ff_t0 = now, ff_spu0 = spu_backlog, ff_made = 0, ff_eff = skew * ff_ratio;
+            }
+        }
+        {
+            // the resampler's skew: the servo's rate, times the speed (audio.stretch off: following it; on: 1)
+            const double eff = (a->stretch ? rate : skew) * ff_ratio;
+            if (std::fabs(eff - sent) >= 0.0002 * std::max(1.0, eff)) {
+                sent = eff;
+                if (ff_play && !a->stretch) ff_eff = eff;
+                a->emu->set_audio_skew(eff);
+            }
+        }
         int got, pulled;
         if (a->stretch) {
             // everything the SPU made comes out (its ring holds only ~43 ms, less than the buffer's target), up to
@@ -193,14 +269,37 @@ static void out_thread(Alsa* a) {
             backlog += st.pending() - Stretch::kLookahead;
             // at the start and after a pause: silence until the buffer is full, then it plays
             if (!primed && a->servo && backlog >= (ever_primed ? a->servo_target : a->first_prime)) primed = ever_primed = true;
+            if (ff_play) {
+                // fast-forward with the stretch (pitch kept): the tempo is the speed the frontend measured, snapped
+                // to the fixed speed when close (what the pacer aims at). The backlog only nudges it: nearly empty
+                // (below 0.4 of the target) slows it down, overfull (above 4 times) speeds it up, and between the two
+                // a small proportional term holds it at the target, so the sound comes back at the usual latency
+                // when fast-forward ends. Until the first speed is measured (a frame or two) the tempo stays 1.
+                const double measured = ff_measured * 1e-3;
+                double w = measured > 0.0 ? measured : 1.0;
+                if (measured > 0.0) {
+                    if (ff_speed != 99 && std::fabs(measured - ff_speed) < 0.05 * ff_speed) w = ff_speed;
+                    // (backlog counts the samples pulled from the SPU's ring twice: once in spu_backlog and again in
+                    // st.pending(); the queue itself is backlog - pulled)
+                    const int q = backlog - pulled;
+                    const double target = a->servo_target, lo = 0.4 * target, hi = 4.0 * target;
+                    // (the proportional term follows the queue smoothed over ~6 chunks: the SPU makes its samples in
+                    // frame-sized bursts, and following those would ripple the tempo at the frame rate)
+                    ff_avg = ff_avg < 0.0 ? q : ff_avg + 0.15 * (q - ff_avg);
+                    if (q < lo) w *= std::max(0.25, q / lo);
+                    else if (q > hi) w *= 1.0 + 0.5 * std::min(1.0, (q - hi) / (double)Stretch::kLookahead);
+                    else w *= 1.0 + 0.05 * std::clamp((ff_avg - target) / target, -1.0, 1.0);
+                }
+                tempo = std::clamp(w, 0.25, 12.0);
+            }
             got = primed || !a->servo ? st.pull(buf.data(), chunk, tempo) : 0;
         } else {
             got = pulled = a->emu->audio(buf.data(), chunk);
             if (dump_in && got > 0) fwrite(buf.data(), 4, got, dump_in);
         }
+        if (ff_play && !a->stretch) ff_made += pulled;
         bool hold = true;
         if (a->servo) {
-            const int64_t now = mono_us();
             dry = pulled > 0 || got > 0 ? 0 : (now - last_got_us > 40000 ? 9 : dry);
             if (pulled > 0 || got > 0) last_got_us = now;
             hold = dry > 8 || a->mute.load(std::memory_order_relaxed);
@@ -216,12 +315,13 @@ static void out_thread(Alsa* a) {
             } else {
                 win_made += pulled;
                 if (now - win_us >= 200000) {
-                    const double made = (double)(win_made + spu_backlog - win_spu) * rate;
-                    speed = 0.6 * speed + 0.4 * std::clamp(made / (48000e-6 * (double)(now - win_us)), 0.3, 1.5);
+                    const double made = (double)(win_made + spu_backlog - win_spu) * rate * ff_ratio;
+                    speed = 0.6 * speed + 0.4 * std::clamp(made / (48000e-6 * (double)(now - win_us)), 0.3,
+                                                           ff_playing ? 12.0 : 1.5);
                     win_us = now, win_made = 0, win_spu = spu_backlog;
                 }
             }
-            if (tick && !hold && hn >= 6 && a->stretch && primed) {
+            if (tick && !hold && hn >= 6 && a->stretch && primed && !ff_play) {
                 double avg = 0;
                 for (int v : hist) avg += v;
                 avg /= 6;
@@ -233,10 +333,12 @@ static void out_thread(Alsa* a) {
                     want = std::clamp(speed * (1.0 + 0.25 * err), 0.6, 1.0);
                 tempo += std::clamp(want - tempo, -0.0015, 0.0015);
                 if (want == 1.0 && tempo > 0.998) tempo = 1.0;
-                skew = rate * tempo;
-                if (std::fabs(rate - sent) >= 0.0002) {
-                    sent = rate;
-                    a->emu->set_audio_skew(rate);
+                const double eff = rate * ff_ratio;
+                skew = eff;
+                if (std::fabs(eff - sent) >= 0.0002 * std::max(1.0, eff)) {
+                    sent = eff;
+                    ff_eff = eff;
+                    a->emu->set_audio_skew(eff);
                 }
             } else if (tick && !hold && hn >= 6 && !a->stretch) {
                 // (the old servo: only with audio.stretch off. With it on and the buffer not primed yet, e.g. after a
@@ -249,15 +351,18 @@ static void out_thread(Alsa* a) {
                 integ = std::clamp(integ + 0.0006 * err, integ_min, 0.02);
                 const double want = std::clamp(1.0 + integ + 0.15 * err, skew_min, 1.02);
                 skew += std::clamp(want - skew, -0.004, 0.004);
-                if (std::fabs(skew - sent) >= 0.0005) {
-                    sent = skew;
-                    a->emu->set_audio_skew(skew);
+                const double eff = skew * ff_ratio;
+                if (std::fabs(eff - sent) >= 0.0005 * std::max(1.0, ff_ratio)) {
+                    sent = eff;
+                    ff_eff = eff;
+                    a->emu->set_audio_skew(eff);
                 }
             }
         }
         if (got > 0) {
             last[0] = buf[(got - 1) * 2];
             last[1] = buf[(got - 1) * 2 + 1];
+            held_frames = 0;
         }
         // ALSA's writei blocks until there is room, which is what paces this loop. Short of samples, hold the
         // last one instead of a click. With the servo, while the game runs and ALSA still has more than ~10 ms
@@ -298,8 +403,10 @@ static void out_thread(Alsa* a) {
                 st_min = st_max = skew; st_sum = st_back = 0;
             }
         }
-        // muted (fast-forward): faded over ~5 ms each way, so neither end clicks
-        const float target = a->mute.load(std::memory_order_relaxed) || refill ? 0.f : 1.f;
+        // Long gaps (menu, state load) and fast-forward fade only the game layer, over ~5 ms.
+        const bool out_of_samples = held_frames >= hold_limit;
+        held_frames = std::min(hold_limit, held_frames + n - got);
+        const float target = a->mute.load(std::memory_order_relaxed) || refill || out_of_samples ? 0.f : 1.f;
         if (gain != target || target == 0.f)
             for (int i = 0; i < n; i++) {
                 gain = target > gain ? std::min(target, gain + 1.f / 240) : std::max(target, gain - 1.f / 240);
@@ -418,6 +525,21 @@ Alsa* alsa_start(Emu& emu, const Config& cfg) {
 void alsa_mute(Alsa* a, bool on) {
     if (!a || a->mute.exchange(on) == on) return;
     Log(LogLevel::Info, "[alsa] game sound %s\n", on ? "faded out (fast-forward)" : "back");
+}
+
+void alsa_ff(Alsa* a, int speed) {
+    if (!a || a->ff.load(std::memory_order_relaxed) == speed) return;
+    a->ff_milli.store(0, std::memory_order_relaxed);  // (until the frontend measures the new speed)
+    if (a->ff.exchange(speed) == speed) return;
+    Log(LogLevel::Info, "[alsa] fast-forward sound: %s\n",
+        speed ? (a->stretch ? (speed == 99 ? "on, Max's speed followed" : "on, pitch kept")
+                            : (speed == 99 ? "pitch follows Max's real speed" : "pitch follows the speed"))
+               : "off");
+}
+
+void alsa_ff_rate(Alsa* a, double speed) {
+    if (!a) return;
+    a->ff_milli.store((int)std::lround(std::clamp(speed, 0.0, 12.0) * 1000.0), std::memory_order_relaxed);
 }
 
 void alsa_stop(Alsa* a) {

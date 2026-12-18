@@ -224,7 +224,8 @@ static void test_ff_speed() {
     CHECK(ff_speed_of("3") == 3);
     CHECK(ff_speed_of("2") == 2);
     CHECK(ff_speed_of("99") == 99);
-    CHECK(ff_speed_of("4") == 99);
+    CHECK(ff_speed_of("4") == 4);
+    CHECK(ff_speed_of("5") == 99);
     CHECK(ff_speed_of("") == 2);
     CHECK(ff_speed_of("fast") == 2);
 }

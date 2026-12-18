@@ -1,7 +1,8 @@
-// Time stretch without a change of pitch (WSOLA), for the sound thread's rate servo (src/alsa.cpp). A game running
-// below full speed makes fewer samples than ALSA plays; stretching them by resampling (the servo's old way) lowers
-// the pitch with the speed. This repeats or skips short stretches of the waveform instead, each joined where it
-// lines up best with what was played, so the sound keeps its pitch and only its tempo follows the game.
+// Time stretch without a change of pitch (WSOLA), for the sound thread's rate and fast-forward (src/alsa.cpp). A
+// game running below full speed makes fewer samples than ALSA plays, and fast-forward makes more; stretching or
+// compressing by resampling would lower or raise the pitch with the speed. This repeats or skips short stretches of
+// the waveform instead, each joined where it lines up best with what was played, so the sound keeps its pitch and
+// only its tempo follows the game.
 #pragma once
 #include <cstdint>
 #include <vector>
@@ -17,7 +18,8 @@ public:
 
     Stretch();
     void push(const int16_t* stereo, int frames);
-    // up to max_frames of output; tempo = input frames used per output frame (below 1 stretches, 1 passes through)
+    // up to max_frames of output; tempo = input frames used per output frame (below 1 stretches, 1 passes through,
+    // above 1 compresses: fast-forward)
     int pull(int16_t* stereo, int max_frames, double tempo);
     // input not yet played, in input frames (what is queued in the window and still to come)
     int pending() const;

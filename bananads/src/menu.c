@@ -764,7 +764,7 @@ static void draw_top(void) {
             y += S(16);
             text(c, &F_MED, "BUTTONS", L, y, S(14), C_TEALTXT, 0, 0);
             y += S(28);
-            static const char *const keys[][2] = { { "F / L3", "this menu" }, { "F + R", "save to slot 1" },
+            static const char *const keys[][2] = { { "F / HOME", "this menu" }, { "F + R", "save to slot 1" },
                                                    { "F + L", "load slot 1" }, { "F + START", "save your spot and quit" } };
             for (int i = 0; i < 4 && y + S(24) <= y1 - S(12); i++, y += S(30)) {
                 float kw = text_w(&F_MED, keys[i][0], S(15), 99) + S(14);
@@ -914,7 +914,7 @@ static void draw_bottom(void) {
             mq_pick = sel; text(c, &F_MED, tile_label[i], x + tw / 2.0f, cy + S(60), S(20), fg, tw - S(16), 1); mq_pick = 0;
             char h[64] = "";
             switch (i) {
-            case 0: snprintf(h, sizeof h, "or press F / L3"); break;
+            case 0: snprintf(h, sizeof h, "or press F / HOME"); break;
             case 1: snprintf(h, sizeof h, "%d slots", NSLOT); break;
             case 2: if (nb >= 0) snprintf(h, sizeof h, "last: slot %d", nb + 1); else snprintf(h, sizeof h, "no saves yet"); break;
             case 3: snprintf(h, sizeof h, H.opt_count && H.opt_count(H.ctx) ? "volume, shader, effects" : "volume, brightness"); break;
@@ -951,7 +951,19 @@ static void draw_bottom(void) {
         }
     } else if (s == SC_SET) {
         draw_header(c, "Quick settings", "changes apply at once", 1);
-        int y = gy0, rh = nrows > 6 ? S(38) : nrows > 3 ? S(48) : S(54), gap = nrows > 6 ? S(5) : nrows > 3 ? S(6) : S(10);
+        /* The help line under the rows is drawn at y + S(6); the footer's Back pill starts at c->h - S(56). The rows
+         * are sized to leave the help room, so a full page of emulator options (up to 8 rows) never pushes the
+         * description onto the Back button (the missing padding: 8 rows put the help at ~408 on a 480-line panel). */
+        int rh, gap;
+        {
+            int help_top = c->h - S(56) - S(24);
+            int room = help_top - gy0 - S(6) - (nrows > 0 ? nrows - 1 : 0) * S(5);
+            rh = nrows > 3 ? room / (nrows > 0 ? nrows : 1) : S(54);
+            if (rh > S(48)) rh = S(48);
+            if (rh < S(30)) rh = S(30);
+            gap = nrows > 3 ? S(5) : S(10);
+        }
+        int y = gy0;
         for (int r = 0; r < nrows; r++) {
             int sel = r == sel_set, id = rows[r];
             R_ROW[r] = (rect){ gx0, y, gx1, y + rh }; R_BAR[r] = (rect){ 0, 0, 0, 0 };
