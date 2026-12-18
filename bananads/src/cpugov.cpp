@@ -19,7 +19,8 @@
 //
 // Settings: cpugov (on), cpugov.min_khz (1104000: 816 MHz dropped frames at 2x even in a still scene),
 // cpugov.max_khz (the hardware's top), cpugov.max_soft (off: past max_khz while the game can't keep up),
-// cpugov.memory (on), cpugov.dir ($BANANADS_DATA/cpugov), cpugov.log (off: a line per window).
+// cpugov.cap_4x_khz (1608000: the top at render.scale 4), cpugov.memory (on), cpugov.dir ($BANANADS_DATA/cpugov),
+// cpugov.log (off: a line per window).
 #include "cpugov.h"
 
 #include <dirent.h>
@@ -87,6 +88,10 @@ static const int BAD_FOR_S = 1800, BAD_MAX_S = 7 * 86400, FORGIVE_MS = 120000, M
 static const int MAXT = 64, NF = 24;
 
 static int freqs[NF], nf, cur, fmin_, fmax_, hwmax_, before_ = -1;
+// cpugov.cap_4x_khz (1608000; 0: none): at render.scale 4 the highest clock cpugov may use, whatever max_khz and
+// max_soft say. The handhelds' kernel thermal cap (70 C on the RG DS Plus) trips at 4x after ~36 s at 1992 MHz and
+// after ~77 s at 1608 MHz, and 1608 MHz costs 1.5% of the frame rate at 4x (1416 MHz: 13%), so the top is held there
+static int cap_khz = 0;
 static long long bad_until[NF], now_ns;
 static int strikes[NF], proof_ms[NF];
 static int retry_ms;  // clean time at the current clock while the clock just below it is banned (the retry below)
@@ -147,6 +152,13 @@ static int fit_to(double khz, int top) {
     for (int i = 0; i < nf; i++)
         if (freqs[i] >= fmin_ && freqs[i] <= top && freqs[i] >= khz) return freqs[i];
     return top;
+}
+// the highest available clock at or under khz (khz itself when there is none: the kernel clamps it)
+static int snap_down(int khz) {
+    int best = 0;
+    for (int i = 0; i < nf; i++)
+        if (freqs[i] <= khz && freqs[i] > best) best = freqs[i];
+    return best ? best : khz;
 }
 static int step_up(int khz) { return fit_to(khz + 1, soft_max ? hwmax_ : fmax_); }
 static int idx(int khz) {
@@ -498,6 +510,13 @@ void cpugov_start(const Config& cfg, GovFeed* feed) {
         return;
     }
     if (hwmax_ < fmax_) hwmax_ = fmax_;
+    // cpugov.cap_4x_khz (1608000; 0: none): at render.scale 4 the highest clock, whatever max_khz and max_soft say
+    const int cap4 = (int)cfg.num("cpugov.cap_4x_khz", 1608000);
+    cap_khz = feed->scale >= 4 && cap4 > 0 ? snap_down(cap4) : 0;
+    if (cap_khz > 0) {
+        if (fmax_ > cap_khz) fmax_ = cap_khz;
+        if (hwmax_ > cap_khz) hwmax_ = cap_khz;
+    }
     soft_max = cfg.flag("cpugov.max_soft", false) && fmax_ < hwmax_;
     // the memory: per game (the ROM's file name) and scale
     const char* data = getenv("BANANADS_DATA");
@@ -517,6 +536,8 @@ void cpugov_start(const Config& cfg, GovFeed* feed) {
     }
     Log(LogLevel::Info, "[cpugov] on: %d..%d MHz%s, down a step after %d s without a late frame\n", fmin_ / 1000,
         fmax_ / 1000, soft_max ? " (soft: higher while the game can't keep up)" : "", DOWN_AFTER * window_ms / 1000);
+    if (cap_khz > 0)
+        Log(LogLevel::Info, "[cpugov] at %dx the top is %d MHz (cpugov.cap_4x_khz)\n", feed->scale, cap_khz / 1000);
     if (!soft_max && cur > fmax_ && wr_int(pol("scaling_max_freq").c_str(), fmax_) == 0) cur = fmax_;
     feed_ = feed;
     gov_on = true;
