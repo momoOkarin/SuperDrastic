@@ -2033,10 +2033,10 @@ int run_kms(Emu& emu, const Config& cfg) {
         dp.close();
         return 1;
     }
-    // kms.ff_draw (refresh|half|every|<N>): which frames fast-forward draws (src/ffdraw.h): only the frame about to be
+    // kms.ff_draw (refresh|half|every|<N>; the default 4): which frames fast-forward draws (src/ffdraw.h): only the frame about to be
     // shown, at most one a refresh (the default), one every two refreshes, one every N of them, or every frame as
     // before. It needs the Banana 2D engine (and Gengis for the 3D); with another renderer every frame is drawn
-    const std::string ff_draw_text = cfg.str("kms.ff_draw", "refresh");
+    const std::string ff_draw_text = cfg.str("kms.ff_draw", "4");
     const double ff_draw_n = ff_draw_refreshes(ff_draw_text);
     const FfDraw ff_draw_mode = ff_draw_of(ff_draw_text);
     const long long ff_draw_us = ff_draw_every_us(ff_draw_mode, dp.period_us, ff_draw_n);
