@@ -1182,6 +1182,9 @@ bool Emu::load_rom(const std::string& path) {
     // jit.divblock: an STM onto the divider's or the square root's parameters starts the unit once, not once per word
     // (melonDS patch 0122; exact, default on)
     nds_->DivSqrtBlock = cfg_.flag("jit.divblock", true);
+    // jit.divread: the JIT's block loads whose words all fall on the divider's or the square root's 32-bit-readable
+    // registers read their fields in one pass (the read counterpart of jit.divblock; exact; off this round)
+    nds_->DivSqrtReadBlock = cfg_.flag("jit.divread", false);
 
     RendererSettings rs{};
     rs.ScaleFactor = 1;
