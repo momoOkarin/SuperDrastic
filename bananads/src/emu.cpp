@@ -1195,6 +1195,9 @@ bool Emu::load_rom(const std::string& path) {
     // jit.divread: the JIT's block loads whose words all fall on the divider's or the square root's 32-bit-readable
     // registers read their fields in one pass (the read counterpart of jit.divblock; exact; off this round)
     nds_->DivSqrtReadBlock = cfg_.flag("jit.divread", false);
+    // core.fast_divsched: the divider's or square root's start cancels and reschedules its event in one pass instead
+    // of two (exact: the same scheduler state; off this round)
+    nds_->FastDivSched = cfg_.flag("core.fast_divsched", false);
 
     RendererSettings rs{};
     rs.ScaleFactor = 1;
