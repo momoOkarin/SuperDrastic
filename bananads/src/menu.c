@@ -1485,19 +1485,42 @@ static void ov_draw_level(canvas *c) {   /* the pill's own picture: c is exactly
         fill(c, sx, cy - S(8), ex, cy + S(8), i < (ov_pct + 5) / 10 ? C_CYAN : C_LINE, 1.0f);
     }
 }
+/* the counter's words: the game's own rate when it draws 3D and runs slower than the emulator (a heavy scene: the DS's
+ * frames come every other one; Pokémon White's map: a 3D frame every other DS frame) with the emulator's beside it,
+ * whole frames both (the game's own rate moves by tenths from one two-second reading to the next: 29.8 to 30.3 over a
+ * game at 30), else the emulator's to a tenth, which is also the 2D games'; and the fast-forward's mark, empty when it
+ * is off */
+static void ov_fps_text(char *t, int tn, char *f, int fn) {
+    if (of_game >= 0 && of_val - of_game >= 15)
+        snprintf(t, tn, "%d FPS  emu %d", (of_game + 5) / 10, (of_val + 5) / 10);
+    else snprintf(t, tn, "%d.%d FPS", of_val / 10, of_val % 10);
+    f[0] = 0;
+    if (of_ff) { if (of_ff == 99) snprintf(f, fn, ">> Max"); else snprintf(f, fn, ">> %dx", of_ff); }
+}
+/* its width at px, each digit at the font's widest: the card keeps its length as the numbers change */
+static float ov_fps_w(const char *t, float px) {
+    static int widest;
+    if (!widest) {
+        widest = '0';
+        for (int d = '0', a = 0; d <= '9'; d++) {
+            int adv, lsb; stbtt_GetCodepointHMetrics(&F_MED.f, d, &adv, &lsb);
+            if (adv > a) { a = adv; widest = d; }
+        }
+    }
+    char u[40]; int i;
+    for (i = 0; t[i] && i < (int)sizeof u - 1; i++) u[i] = t[i] >= '0' && t[i] <= '9' ? (char)widest : t[i];
+    u[i] = 0;
+    return text_w_raw(&F_MED, u, px, (int)sizeof u);
+}
 static void ov_draw_fps(canvas *c) {   /* the counter's own picture: c is exactly its card */
     ov_card(c, 0, 0, c->w, c->h);
-    /* the game's own rate when it draws 3D and runs slower than the emulator (a heavy scene: the DS's frames come
-     * every other one); the emulator's, which is also the 2D games' */
-    char t[40];
-    if (of_game >= 0 && of_val - of_game >= 15)
-        snprintf(t, sizeof t, "%d.%d FPS  emu %d", of_game / 10, of_game % 10, (of_val + 5) / 10);
-    else snprintf(t, sizeof t, "%d.%d FPS", of_val / 10, of_val % 10);
-    ov_text_raw(c, &F_MED, t, (float)S(12), (float)S(23), (float)S(17), C_CYAN, (float)(c->w - S(20)));
-    if (of_ff) {
-        char f[16]; if (of_ff == 99) snprintf(f, sizeof f, ">> Max"); else snprintf(f, sizeof f, ">> %dx", of_ff);
-        float fw = text_w_raw(&F_MED, f, (float)S(17), 16);
-        ov_text_raw(c, &F_MED, f, (float)(c->w - S(12)) - fw, (float)S(23), (float)S(17), C_LIGHT, fw + 2);
+    char t[40], f[16];
+    ov_fps_text(t, sizeof t, f, sizeof f);
+    const float px = (float)S(17), tw = ov_fps_w(t, px);
+    ov_text_raw(c, &F_MED, t, (float)S(12), (float)S(23), px, C_CYAN, tw + 2);
+    if (f[0]) {   /* the fast-forward's mark after a gap */
+        const float fw = ov_fps_w(f, px);
+        ov_text_raw(c, &F_MED, f, (float)S(12) + tw + (float)S(14), (float)S(23), px, C_LIGHT, fw + 2);
     }
 }
 void bmenu_fps(int fps_x10, int ff) { of_val = fps_x10; of_ff = ff; }
@@ -1584,8 +1607,16 @@ int bmenu_overlay(uint32_t *px, int pitch, int w, int h) {
     if (of_val >= 0) {   /* the FPS counter, under the pop-ups and the pill */
         if (of_val != of_built || of_ff != of_built_ff || w != of_for_w || of_game != of_built_game) {
             canvas probe = { 0, w, strip, sc }, *c = &probe;
-            int wide = of_game >= 0 && of_val - of_game >= 15;   /* "30.0 FPS  emu 60" */
-            if (!ov_make(&OF, of_ff ? S(210) + (wide ? S(70) : 0) : wide ? S(188) : S(118), S(34), S(6), S(6), sc, ov_draw_fps)) of_val = -1;
+            /* the card as long as its words: 12 before them and 12 after, and the fast-forward's mark after a gap of
+             * 14. (Until 2026-12-19 a fixed length whatever the numbers: 118 at a 640-wide panel for "60.0 FPS", 210
+             * with the mark at its far end, 280 with both rates: a 336-pixel bar on the RG DS Plus's 1024-wide panel,
+             * over the game's own top-left corner.) */
+            char t[40], f[16];
+            ov_fps_text(t, sizeof t, f, sizeof f);
+            const float px = (float)S(17);
+            int cw = S(12) + (int)ceilf(ov_fps_w(t, px)) + S(12);
+            if (f[0]) cw += S(14) + (int)ceilf(ov_fps_w(f, px)) + S(12);
+            if (!ov_make(&OF, cw, S(34), S(6), S(6), sc, ov_draw_fps)) of_val = -1;
             of_built = of_val; of_built_ff = of_ff; of_for_w = w; of_built_game = of_game;
         }
         if (of_val >= 0) { if (px) ov_blit(&OF, px, pitch, h, 0); drew = 1; }

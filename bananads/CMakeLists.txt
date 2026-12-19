@@ -325,6 +325,13 @@ add_executable(bananads-ratefit-test tests/ratefit_test.cpp)
 target_include_directories(bananads-ratefit-test PRIVATE src)
 add_test(NAME ratefit COMMAND bananads-ratefit-test)
 
+# The FPS counter's card is as long as its words (tests/menu_fps_test.c).
+add_executable(bananads-menu-fps-test tests/menu_fps_test.c src/menu.c src/lang.c)
+target_include_directories(bananads-menu-fps-test PRIVATE src)
+target_link_libraries(bananads-menu-fps-test PRIVATE pthread m)
+add_test(NAME menu-fps COMMAND bananads-menu-fps-test)
+set_tests_properties(menu-fps PROPERTIES SKIP_RETURN_CODE 77)
+
 # The companion overlay's presenter against a painter made with bovl.c (tests/compoverlay_test.cpp).
 add_executable(bananads-compoverlay-test tests/compoverlay_test.cpp src/compoverlay.cpp src/third_party/bcomp/bovl.c)
 target_include_directories(bananads-compoverlay-test PRIVATE src)
