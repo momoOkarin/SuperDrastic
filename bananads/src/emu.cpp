@@ -865,6 +865,26 @@ bool Emu::load_rom(const std::string& path) {
         else if (v == "off") setenv("MELONDS_JIT_SLICECHAIN", "0", 1);
     }
 
+    // jit.slice_chain7=on|off sets MELONDS_JIT_SLICECHAIN7 (melonDS SliceChain7: when the ARM7's slice ends inside a
+    // block chain and the slice loop would only run it again — no ARM7 timer due, no DMA7, not halted, nothing to
+    // serve — the exit stub does the pass boundary's bookkeeping and the chain goes on; exact), read as the JIT
+    // compiler is created; unset, the environment decides (default off)
+    {
+        const std::string v = cfg_.str("jit.slice_chain7", "");
+        if (v == "on") setenv("MELONDS_JIT_SLICECHAIN7", "1", 1);
+        else if (v == "off") setenv("MELONDS_JIT_SLICECHAIN7", "0", 1);
+    }
+
+    // jit.tsreg=on|off sets MELONDS_JIT_TSREG (melonDS TSREG: w25 holds the CPU's Timestamp address across linked
+    // blocks — ARM_DispatchTs sets it at every return to the loop — so the exit checks read [w25] instead of
+    // materializing the address, 3 instructions off every check; exact), read as the JIT compiler is created;
+    // unset, the environment decides (default off)
+    {
+        const std::string v = cfg_.str("jit.tsreg", "");
+        if (v == "on") setenv("MELONDS_JIT_TSREG", "1", 1);
+        else if (v == "off") setenv("MELONDS_JIT_TSREG", "0", 1);
+    }
+
     // jit.entry_x26=on|off: off sets MELONDS_JIT_NOENTRYX26=1, on unsets it (melonDS patch 0040: ARM_Dispatch sets the
     // fast memory base in x26, so blocks have no entry prologue; read as the JIT compiler is created; default on)
     {
