@@ -1609,18 +1609,32 @@ is the panels' and there is nothing above 60 to cap.
 byte for byte, each also on the handheld (sound tap, checksums): the Timestamp's address kept in a register across
 linked blocks (`jit.tsreg`, three fixes before it ran), the ARM7's slice chain (`jit.slice_chain7`), the divider's and the
 square root's block loads and their start's scheduling, the square root from the host's `sqrt`, an ADPCM channel's sample
-window in registers. In 40 s runs from 50 °C, the first six windows' mean: only `kms.ff_render=idle` on 134.2; with the
-four core settings on top 131.0; with the 2D cache, the Gengis skip, `jit.slice_chain7` and the four on top 135.3; and
-with `jit.tsreg` too 130.4. Inside the run-to-run spread (±1.5%), except `jit.tsreg`, 3-4% below (the JIT's code is
-fetch-bound: smaller exit checks, but every hot stub at another address). A likely reason is this build's profiles: the
-old paths are what the 168 PGO profiles trained, the new ones are compiled without one. They stay in `.ref/bds-perf`
-(`perf-lin-full`) and `.ref/melonDS-perf` (`perf-lin`) with their reports (`.ref/notes/perf/impl-*.md`). Not exact:
+window in registers. **Do they add up?** (The owner's question, 2026-12-19.) Measured once more: the release code with their switches on top
+(bds-perf `exp-micro`, `rel` with the six setting commits; melonDS-perf `perf-lin`), Pokémon White, fast-forward 3x with
+the release defaults (`kms.ff_draw=4`), the clock at 1608 MHz, every run 40 s from 50 °C after the reading had been cool
+for 30 s, three settings interleaved (off, five, six; then six, five, off), five runs of each. The emulator's thread,
+which fast-forward is bound by here, was busy 980 ms/s throughout; its time an emulated frame:
+
+| | ms a frame (mean ± sd) | emulated frames a second | against off |
+|---|---|---|---|
+| off (what the package has) | 6.963 ± 0.048 | 140.7 ± 1.0 | — |
+| the five: `jit.slice_chain7`, `jit.divread`, `core.fast_divsched`, `core.fast_sqrt`, `core.fast_adpcm` | 6.966 ± 0.021 | 140.6 ± 0.4 | +0.003 ± 0.024 ms: nothing |
+| the five and `jit.tsreg` | 6.911 ± 0.034 | 141.7 ± 0.7 | −0.052 ± 0.026 ms: −0.8% |
+
+(mean ± standard deviation over the five runs; a difference's error from the two spreads.) So all together they are worth
+under a frame in a hundred. On paper the four core settings were 4-5.5% of the thread (other games' profiles, with
+Pokémon White's counts assumed) and `jit.tsreg` one more; but the thread's time is not its instruction count: it runs at
+IPC 0.2-0.46, bound by instruction fetch and memory latency, arithmetic off the critical path costs nothing to remove, and
+this build's 168 PGO profiles trained the old paths and know nothing of the new ones. (The first measurement, one run
+each with a frame a refresh, read 134.2 with only `kms.ff_render=idle` on, 135.3 with the five on top and 130.4 with
+`jit.tsreg` too: within the spread, as the five runs show.) They stay in `.ref/bds-perf` (`exp-micro`, `perf-lin-full`)
+and `.ref/melonDS-perf` (`perf-lin`) with their reports (`.ref/notes/perf/impl-*.md`). Not exact:
 `core.rtc_lazy`. Crashed: `jit.budget`. Not finished: `kms.color_cpu`.
 
 **Tooling**: `.ref/perf/` — `build.sh`/`integ-check.sh` (the cross build as Buildroot configures it, then the scene under
 qemu-user against the reference hashes in `qemu-ref.txt`), `qsettings.sh`, `dev.sh` + `kit/dev-run.sh` (a run on the
 handheld from a restored state, another game under a known game's path, the game's page's shader for a run), `validate.sh` (sound tap and 3D checksums
 against the baseline's), `ffsum.sh`, `longsum.sh`, `sum1.py` (a run on a line), `queue6.sh`, `queue7.sh`/`queue7b.sh`
-(other games), `queue9.sh`, `queue11.sh` (the shader), `queue12.sh` (the FPS counter), `mk-bds-patches.sh`; the analysis
+(other games), `queue9.sh`, `queue11.sh` (the shader), `queue12.sh` (the FPS counter), `queue13.sh` (the micro-optimizations, five runs each), `mk-bds-patches.sh`; the analysis
 reports in `.ref/notes/perf/` (`BRIEF.md`, `gengis.md`, `2d-shader.md`, `jit.md`,
 `core.md`, `ff-pipeline.md`).
