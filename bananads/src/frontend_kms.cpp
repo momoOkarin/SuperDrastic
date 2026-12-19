@@ -2056,9 +2056,19 @@ int run_kms(Emu& emu, const Config& cfg) {
     // that has to be drawn whatever (a savestate's, the menu's, a display capture's) waits for the frames before it
     // (Emu::wait_render), so its first line still asks for its own 3D rows during its own frame
     const bool ff_idle = ff_draw_can && cfg.str("kms.ff_render", "idle") == "idle";
+    // kms.autoskip (off): the same at normal speed. Without it a frame whose drawing the render threads can't finish
+    // before the next one waits for them (render.2d_lazy's fence), and the game runs slow: at 4x in heavy scenes the
+    // panels show 30 frames a second and the game runs at half speed. With it a frame is drawn only while the 2D
+    // thread has nothing left to draw and the last drawn frame is 0.9 of a refresh old (so an emulator that keeps
+    // up draws every frame, as before); the others are emulated without being drawn, as fast-forward's are: the
+    // game keeps its speed and the panels show fewer, evenly spread frames (about 30 a second there). Not with
+    // kms.lowlat or run-ahead
+    const bool autoskip = ff_idle && !lowlat && ra_n == 0 && cfg.flag("kms.autoskip", false);
     if (ff_draw_can)
         Log(LogLevel::Info, "[kms] ff_render: %s\n", ff_idle ? "a frame is drawn while the 2D thread is idle; the others wait for nothing" :
                                                               "every frame's end waits for the frame before's drawing");
+    if (autoskip)
+        Log(LogLevel::Info, "[kms] autoskip: on: at normal speed a frame the render threads are still drawing is emulated without being drawn\n");
     if (lowlat) {
         dp.lowlat = true;
         if (long m = cfg.num("kms.lowlat_margin_us", 0); m > 0) dp.margin_us = dp.margin_base = (double)m;
@@ -2406,6 +2416,10 @@ int run_kms(Emu& emu, const Config& cfg) {
         long long ra_t = now_us();
         bool grid_now = false;   // kms.grid_cpu: the 2D engine draws the grid into the frames
         bool asked16 = false, on16 = false;   // kms.rgb565: asked of the 2D engine, and in effect
+        if (autoskip) {  // (kms.autoskip: from the first frame on, fast-forward or not)
+            if (ff_lazy_3d) emu.set_lazy_3d(true);
+            emu.set_lazy_idle(true);
+        }
         while (run.load(std::memory_order_relaxed) && !g_quit && !emu.stopped()) {
             ft_t0 = ft_every ? now_us() : 0;  // (kms.frame_times)
             if (pause_req.load(std::memory_order_acquire)) {  // the menu: at a frame's end, until it closes
@@ -2452,8 +2466,8 @@ int run_kms(Emu& emu, const Config& cfg) {
                 ff = f;
                 ff_frame_us = 0, ff_ema = 0.0;
                 pace.set_speed(ff ? ff : 1);  // (Max: 99 times as often, i.e. no wait at all in practice)
-                if (ff_lazy_3d) emu.set_lazy_3d(ff != 0);  // (kms.ff_draw: 3D frames start when a line asks for them)
-                if (ff_idle) emu.set_lazy_idle(ff != 0);   // (kms.ff_render=idle: a frame that draws nothing waits for nothing)
+                if (ff_lazy_3d) emu.set_lazy_3d(ff != 0 || autoskip);  // (kms.ff_draw: 3D frames start when a line asks for them)
+                if (ff_idle) emu.set_lazy_idle(ff != 0 || autoskip);   // (kms.ff_render=idle: a frame that draws nothing waits for nothing)
 #ifdef BANANADS_ALSA
                 // (muted first when fast-forward starts: the sound thread never sees the speed on before the mute)
                 if (ff) {
@@ -2531,10 +2545,12 @@ int run_kms(Emu& emu, const Config& cfg) {
 #endif
             // kms.ff_draw: fast-forward draws only the frame that is about to be shown (src/ffdraw.h). A frame is
             // always drawn when something reads its picture back: the first one, a savestate, the menu, a format
-            // change, and while the game has a display capture running or armed
-            bool draw = !ff_draw_can || ff_draw_frame(ff_draw_mode, ff != 0, t_start, ff_last_draw, ff_draw_us,
+            // change, and while the game has a display capture running or armed. (kms.autoskip: the same rule at
+            // normal speed, where only the render threads being busy leaves a frame undrawn)
+            const bool skipping = ff != 0 || autoskip;   // frames may be left undrawn because the render threads are busy
+            bool draw = !ff_draw_can || ff_draw_frame(ff_draw_mode, skipping, t_start, ff_last_draw, ff_draw_us,
                                                      ff_force, emu.capture_pending());
-            if (draw && ff && ff_idle) {
+            if (draw && skipping && ff_idle) {
                 // (kms.ff_render=idle: drawn while the 2D thread has nothing left, else emulated without drawing below;
                 // a frame that has to be drawn whatever waits for the frames before it, as every frame's end used to)
                 if (ff_force || emu.capture_pending())
