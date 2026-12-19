@@ -91,6 +91,7 @@ public:
     void SetMerge(bool on) { Merge = on; }
     void SetOutSkip(bool on) { OutSkipOn = on; }  // render.2d_out_skip; takes effect when the 2D thread starts
     void SetSkip(bool on) { SkipLines = on; }  // render.2d_skip; takes effect when the 2D thread starts  // render.2d_merge; takes effect when the 2D thread starts
+    void SetSkipA(bool on) { SkipA = on; }     // render.2d_skip_a; takes effect when the 2D thread starts
     // render.2d_test_delay (tests only): the 2D thread sleeps this many microseconds after each job, so that it falls
     // behind and the ring and the log fill (their full paths are rare otherwise). The same pictures, slower.
     void SetTestDelay(u32 us) { TestDelayUs = us; }
@@ -230,6 +231,22 @@ private:
     std::unique_ptr<BananaRenderer2D::SprSnap[]> SnapB;   // [192]
     u64 StatMiss[4] = {}, StatGenRegion[6] = {};   // (render.2d_skip: why lines were drawn; GenB by region)
     const u32* DrawBCached(Job& job, BananaRenderer2D& b);
+    // render.2d_skip_a (default off; 3x/4x with the 2D thread and render.2d_fast): unit A's 3D lines drawn from a
+    // cache of their split products (BananaRenderer2D::SplitSave) when everything but the 3D rows is as it was when
+    // the line was cached: the same key as unit B's DrawBCached, over unit A's own copies (GenA counts the copy
+    // log's records that change them byte for byte). A hit skips the BG layer draws, the window work, the sprite
+    // resolve and both split composites; the quarter composites, the effects and the emit still run (they need the
+    // 3D pixels, which are new every frame). Same pictures
+    bool SkipA = false, SkipAing = false;
+    std::unique_ptr<LineKey[]> KeysA;                   // [192]
+    std::unique_ptr<BananaRenderer2D::SplitSave[]> SaveA;   // [192]
+    std::unique_ptr<BananaRenderer2D::SprSnap[]> SnapA;     // [192] (SnapKeys: the sprite line by what it drew)
+    SprKey SprKeyA;                     // the last sprite line unit A drew
+    u64 GenA = 0, GenANoObj = 0;        // records of the copy log that changed unit A's copies (the latter: but OBJ VRAM and OAM)
+    u64 StatSkippedA = 0;
+    u64 StatMissA[4] = {}, StatGenRegionA[6] = {};   // why unit A's lines were drawn; GenA by region
+    u64 StatANo3D = 0, StatAPlain = 0;  // lines drawn without a 3D step, and with one but no split products
+    void DrawACached(Job& job, BananaRenderer2D& a);
     // render.2d_out_skip (default on; at 3x/4x with render.2d_skip, drawing into the frontend's buffers): unit B's line
     // isn't written again into a buffer whose row already holds it. Per buffer (the frontend's slots, up to 8) and
     // row: the cached line's version (VerB, new each time DrawBCached draws the line), brightness and display bit it
