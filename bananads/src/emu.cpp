@@ -1284,6 +1284,11 @@ bool Emu::load_rom(const std::string& path) {
     // from a line cache instead of being drawn again (the copy log's records compared byte for byte). Same pictures
     if (banana2d) banana_->SetSkip(cfg_.flag("render.2d_skip", true));
     if (banana2d) banana_->SetOutSkip(cfg_.flag("render.2d_out_skip", true));
+    // render.2d_skip_a (off): with the 2D thread at 3x/4x, unit A's 3D lines whose registers, memory and sprite line
+    // are as when last drawn (the copy log's records compared byte for byte, unit A's copies) come from a cache of
+    // their split products, and only the quarter composites, the effects and the emit run (they need the new 3D
+    // rows). Same pictures; the [2d] line at exit counts the lines taken from the cache
+    if (banana2d) banana_->SetSkipA(cfg_.flag("render.2d_skip_a", false));
     // render.2d_test_delay (tests only, default 0): the 2D thread sleeps this many microseconds after each job, so that
     // it falls behind and the job ring and the copy log fill: the checks then reach their full paths
     if (banana2d) banana_->SetTestDelay((u32)cfg_.num("render.2d_test_delay", 0));
