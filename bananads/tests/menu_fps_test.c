@@ -1,9 +1,12 @@
-/* The FPS counter's card (bmenu_overlay's, src/menu.c) is as long as its words. Until 2026-12-19 it had a fixed length
- * whatever the numbers: 118 at a 640-wide panel for "60.0 FPS", 210 with the fast-forward's mark at its far end, 280
- * with both rates: a 336-pixel bar on the RG DS Plus's 1024-wide panel, over the game's own top-left corner. Now it
- * ends a padding after the last letter's ink, and keeps its length as the digits change. Draws the counter into a
- * panel-sized picture and measures it, at the RG DS Plus's 1024-wide panel and at 640. Needs a TTF font
- * ($BANANADS_MENU_FONT, else DejaVuSans in one of the usual places); exits 77 (skipped) without one. */
+/* The FPS counter (bmenu_overlay's, src/menu.c): its words alone over the game's picture, each with a dark outline;
+ * no card. Until 2026-12-19 it had a card of a fixed length whatever the numbers (118 at a 640-wide panel for
+ * "60.0 FPS", 210 with the fast-forward's mark at its far end, 280 with both rates: a 336-pixel black bar on the RG DS
+ * Plus's 1024-wide panel); as long as its words from then, until 2026-12-20; nothing around them since (the owner asked
+ * for the background and the border transparent). The emulator's number always carries its label ("emu 60.0" where it
+ * stood as "60.0 FPS": the owner took the label's absence, in scenes with no second number to put beside it, for a
+ * counter that failed). Draws the counter into a panel-sized picture and measures it, at the RG DS Plus's 1024-wide
+ * panel and at 640. Needs a TTF font ($BANANADS_MENU_FONT, else DejaVuSans in one of the usual places); exits 77
+ * (skipped) without one. */
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -49,28 +52,35 @@ static void dump(const char *name) {
         unsigned char line[560 * 3 + 3] = { 0 };
         for (int x = 0; x < cw; x++) {
             const uint32_t px = pic[(size_t)y * W + x];
-            line[x * 3] = (unsigned char)(px & 255); line[x * 3 + 1] = (unsigned char)((px >> 8) & 255); line[x * 3 + 2] = (unsigned char)((px >> 16) & 255);
+            line[x * 3] = (unsigned char)(px & 255); line[x * 3 + 1] = (unsigned char)((px >> 8) & 255); line[x * 3 + 2] = (unsigned char)(px >> 16 & 255);
         }
         fwrite(line, 1, (size_t)row, f);
     }
     fclose(f);
 }
 
-/* the counter over a plain picture: the card's width in pixels (0: nothing drawn), and where the words' ink ends
- * (the accent colour: red well above blue; the card's border is neutral) */
-static int card(int *ink_right) {
-    const uint32_t bg = 0x556677;
+/* the counter over a plain picture. Returns where anything drawn ends (0: nothing drawn): the words' outline included.
+ * ink_left, ink_right: where the accent-coloured words' ink begins and ends (-1: none; the accent colour has red well
+ * above blue, the outline is dark and neutral; the fast-forward's mark is light, not accent). share: how much of the
+ * strip the counter's box would cover is changed at all (a card: nearly all of it; words alone: a third at most) */
+static int extent(int *ink_left, int *ink_right, int *share) {
+    const char *bgenv = getenv("MENU_FPS_BG");   /* (to look at it over another picture: MENU_FPS_BG=ffffff) */
+    const uint32_t bg = bgenv ? (uint32_t)strtoul(bgenv, 0, 16) : 0x556677;
     for (int i = 0; i < W * H; i++) pic[i] = bg;
     const int drew = bmenu_overlay(pic, W, W, H);
-    int right = -1, ink = -1;
+    int right = -1, il = -1, ir = -1, changed = 0;
+    const int bx = S(6), by = S(6), bh = S(34);
     for (int y = 0; y < H; y++)
         for (int x = 0; x < W; x++) {
             const uint32_t p = pic[(size_t)y * W + x];
             if (p == bg) continue;
             if (x > right) right = x;
-            if ((int)((p >> 16) & 255) - (int)(p & 255) > 40 && x > ink) ink = x;
+            if (y >= by && y < by + bh && x >= bx) changed++;
+            if ((int)((p >> 16) & 255) - (int)(p & 255) > 40) { if (il < 0 || x < il) il = x; if (x > ir) ir = x; }
         }
-    *ink_right = ink;
+    *ink_left = il;
+    *ink_right = ir;
+    *share = right < bx ? 0 : 100 * changed / ((right + 1 - bx) * bh);
     return drew && right >= 0 ? right + 1 : 0;
 }
 
@@ -78,55 +88,57 @@ static void at_width(int w) {
     W = w; H = w * 3 / 4; k = w / 640.0f;
     free(pic);
     if (!(pic = malloc((size_t)W * H * 4))) { perror("malloc"); exit(2); }
-    const int pad = S(12);
-    printf("at %d wide (a pixel of the 640-wide design is %.2f here; the padding is %d px):\n", w, k, pad);
-    int ink;
+    const int o = S(1) < 1 ? 1 : S(1);   /* the outline's reach (menu.c's ov_text_outlined) */
+    printf("at %d wide (a pixel of the 640-wide design is %.2f here; the outline reaches %d px):\n", w, k, o);
+    int il, ir, share;
     bmenu_fps_game(-1);
-    bmenu_fps(600, 0);   /* "60.0 FPS" */
-    int c = card(&ink), c0 = c;
+    bmenu_fps(600, 0);   /* "emu 60.0" */
+    int c = extent(&il, &ir, &share), c0 = c, il0 = il;
     dump("fps");
-    printf("  \"60.0 FPS\": the card %d px, its words end at %d: %d px after them\n", c, ink, c - 1 - ink);
-    expect(c > 0 && ink > 0, "drawn");
-    expect(c - 1 - ink >= pad - 2 && c - 1 - ink <= pad + 8, "the card ends a padding after the words");
-    expect(c < S(118), "shorter than the fixed 118 (of a 640-wide panel) it was");
+    printf("  \"emu 60.0\": drawn to %d, its words from %d to %d; %d%% of the strip changed\n", c, il, ir, share);
+    expect(c > 0 && il > 0 && ir > il, "drawn");
+    expect(c - 1 - ir >= o && c - 1 - ir <= o + 1, "the words end where their outline does: no card after them");
+    expect(share < 40, "no card: words alone over the picture");
     bmenu_fps(599, 0);
-    c = card(&ink);
-    printf("  \"59.9 FPS\": the card %d px\n", c);
-    expect(c == c0, "the same length with other digits");
+    c = extent(&il, &ir, &share);
+    printf("  \"emu 59.9\": drawn to %d (%d from \"emu 60.0\")\n", c, c - c0);
+    expect(il == il0 && c - c0 < o + 2 && c0 - c < S(4), "other digits: the words begin where they did, about as long");
     bmenu_fps(110, 0);
-    c = card(&ink);
-    printf("  \"11.0 FPS\": the card %d px\n", c);
-    expect(c == c0, "the same length with narrow digits");
+    c = extent(&il, &ir, &share);
+    printf("  \"emu 11.0\": drawn to %d (%d from \"emu 60.0\")\n", c, c - c0);
+    expect(il == il0 && c <= c0 + o + 1 && c0 - c < S(12), "narrow digits: no longer, from the same place");
     bmenu_fps(600, 0);
     bmenu_fps_game(300);   /* "30 FPS  emu 60" */
-    c = card(&ink);
+    c = extent(&il, &ir, &share);
     dump("fps-emu");
-    printf("  \"30 FPS  emu 60\": the card %d px, its words end at %d: %d px after them\n", c, ink, c - 1 - ink);
-    expect(c - 1 - ink >= pad - 2 && c - 1 - ink <= pad + 8, "with both rates too");
-    expect(c <= S(188), "shorter than the fixed 188 it was");
+    printf("  \"30 FPS  emu 60\": drawn to %d, its words from %d to %d; %d%% of the strip changed\n", c, il, ir, share);
+    expect(il - il0 <= 2 && il0 - il <= 2 && c > c0 + S(30), "both rates: the game's own before the emulator's, from the same place");
+    expect(share < 40, "no card with both rates either");
+    expect(c < S(188), "shorter than the fixed 188 it was");
     bmenu_fps_game(297);   /* 29.7: "30 FPS  emu 60" all the same (the game's own rate in whole frames) */
-    const int c_low = card(&ink);
+    const int c_low = extent(&il, &ir, &share);
     bmenu_fps_game(303);
-    const int c_high = card(&ink);
-    expect(c_low == c && c_high == c, "the game's own 29.7 and 30.3: \"30 FPS\", the same card");
+    const int c_high = extent(&il, &ir, &share);
+    expect(c_low == c && c_high == c, "the game's own 29.7 and 30.3: \"30 FPS\", the same words");
     bmenu_fps_game(300);
     bmenu_fps_game(-1);
-    bmenu_fps(1519, 3);   /* "151.9 FPS" and ">> 3x" */
-    c = card(&ink);
+    bmenu_fps(1519, 3);   /* "emu 151.9" and ">> 3x" */
+    c = extent(&il, &ir, &share);
     dump("fps-ff");
-    printf("  \"151.9 FPS  >> 3x\": the card %d px (%d more than the words alone)\n", c, c - c0);
-    expect(c > c0 && c - c0 < S(86), "the fast-forward's mark after a gap, not at a fixed far end");
+    printf("  \"emu 151.9  >> 3x\": drawn to %d, the accent words end at %d\n", c, ir);
+    expect(c - 1 - ir >= S(14) + S(20), "the fast-forward's mark after a gap, not at a fixed far end");
     expect(c < S(210), "shorter than the fixed 210 it was");
-    bmenu_fps(600, 99);   /* ">> Max" */
-    c = card(&ink);
-    printf("  \"60.0 FPS  >> Max\": the card %d px\n", c);
+    expect(share < 40, "no card with the mark");
+    bmenu_fps(600, 99);   /* "emu 60.0  >> Max" */
+    c = extent(&il, &ir, &share);
+    printf("  \"emu 60.0  >> Max\": drawn to %d\n", c);
     expect(c > c0 && c < S(210), "\"Max\" too");
     bmenu_fps_game(300);
-    c = card(&ink);
-    printf("  \"30 FPS  emu 60  >> Max\": the card %d px\n", c);
+    c = extent(&il, &ir, &share);
+    printf("  \"30 FPS  emu 60  >> Max\": drawn to %d\n", c);
     expect(c < S(280), "with both rates and the mark: shorter than the fixed 280 it was");
     bmenu_fps(-1, 0);
-    c = card(&ink);
+    c = extent(&il, &ir, &share);
     expect(c == 0, "hidden: nothing drawn");
 }
 

@@ -76,6 +76,7 @@ static long long now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC
 #define C_EMPTY0  0x1a191f      /* an empty slot's hatching */
 #define C_EMPTY1  0x24222a
 #define C_NOPIC   0x38333b
+#define C_SHADOW  0x0c0b10      /* the outline of words drawn over a game's picture (the FPS counter's) */
 
 /* ---------- drawing: XRGB8888 canvases in ordinary memory, copied to the panel's buffer when done ---------- */
 typedef struct { uint32_t *px; int w, h; float s; } canvas;   /* s: panel width / 640 (layouts are made at 640x480) */
@@ -238,6 +239,7 @@ static float text_w_raw(font *F, const char *t, float px, int max_cp) {
  * "...": 1.5 s still, 36 px/s (at 640 wide) to its end, 1.5 s still, back. The same timing as BananaOS's menu
  * (rnds::marqueeOffset). The loop redraws while one moves (mq_moving) and when its pause ends (mq_wake_at) */
 static int mq_pick, text_raw_mq, mq_moving;
+static float text_alpha = 1.0f;   /* text_raw's coverage is scaled by this (an outline drawn at nine tenths) */
 static long long mq_t0, mq_wake_at;
 static char mq_key[200];
 static long long mq_now(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec * 1000LL + ts.tv_nsec / 1000000; }
@@ -295,7 +297,7 @@ static void text_raw(canvas *c, font *F, const char *t, float x, float y, float 
             for (int yy = 0; yy < gh; yy++) for (int xx = 0; xx < gw; xx++) {
                 int v = gb[yy * gw + xx];
                 if (cjk) v = v >= 128 ? 255 : 0;   /* a pixel font: on or off */
-                if (v) blendpx(c, ox + xx, oy + yy, rgb, v / 255.0f);
+                if (v) blendpx(c, ox + xx, oy + yy, rgb, v / 255.0f * text_alpha);
             }
         }
         pen += adv * sc; prev = cp; pf = g;
@@ -1485,15 +1487,16 @@ static void ov_draw_level(canvas *c) {   /* the pill's own picture: c is exactly
         fill(c, sx, cy - S(8), ex, cy + S(8), i < (ov_pct + 5) / 10 ? C_CYAN : C_LINE, 1.0f);
     }
 }
-/* the counter's words: the game's own rate when it draws 3D and runs slower than the emulator (a heavy scene: the DS's
- * frames come every other one; Pokémon White's map: a 3D frame every other DS frame) with the emulator's beside it,
- * whole frames both (the game's own rate moves by tenths from one two-second reading to the next: 29.8 to 30.3 over a
- * game at 30), else the emulator's to a tenth, which is also the 2D games'; and the fast-forward's mark, empty when it
- * is off */
+/* the counter's words: the emulator's frames a second, its label always there ("emu 60.0"; until 2026-12-20 it stood
+ * alone as "60.0 FPS", and the owner took its missing label for a counter that failed: it depends on the scene whether
+ * there is a second number to put it beside); before it, when the game draws 3D and runs slower than the emulator (a
+ * heavy scene: the DS's frames come every other one; Pokémon White's map: a 3D frame every other DS frame), the game's
+ * own rate in whole frames (it moves by tenths from one two-second reading to the next: 29.8 to 30.3 over a game at 30),
+ * the emulator's beside it in whole frames too; and the fast-forward's mark, empty when it is off */
 static void ov_fps_text(char *t, int tn, char *f, int fn) {
     if (of_game >= 0 && of_val - of_game >= 15)
         snprintf(t, tn, "%d FPS  emu %d", (of_game + 5) / 10, (of_val + 5) / 10);
-    else snprintf(t, tn, "%d.%d FPS", of_val / 10, of_val % 10);
+    else snprintf(t, tn, "emu %d.%d", of_val / 10, of_val % 10);
     f[0] = 0;
     if (of_ff) { if (of_ff == 99) snprintf(f, fn, ">> Max"); else snprintf(f, fn, ">> %dx", of_ff); }
 }
@@ -1512,15 +1515,27 @@ static float ov_fps_w(const char *t, float px) {
     u[i] = 0;
     return text_w_raw(&F_MED, u, px, (int)sizeof u);
 }
-static void ov_draw_fps(canvas *c) {   /* the counter's own picture: c is exactly its card */
-    ov_card(c, 0, 0, c->w, c->h);
+/* the words with a dark outline a pixel wide (of the 640-wide design), so they read over snow and over a night scene
+ * alike: drawn eight times around their place in the shadow's colour at nine tenths, then in their own */
+static void ov_text_outlined(canvas *c, font *F, const char *t, float x, float base, float px, uint32_t rgb, float maxw) {
+    const int o = S(1) < 1 ? 1 : S(1);
+    text_alpha = 0.9f;
+    for (int dy = -o; dy <= o; dy += o)
+        for (int dx = -o; dx <= o; dx += o)
+            if (dx || dy) ov_text_raw(c, F, t, x + dx, base + dy, px, C_SHADOW, maxw);
+    text_alpha = 1.0f;
+    ov_text_raw(c, F, t, x, base, px, rgb, maxw);
+}
+static void ov_draw_fps(canvas *c) {   /* the counter's own picture: c is exactly its box */
+    /* no card: the words alone over the game's picture (until 2026-12-20 ROCKNIXDS's card, a light border and the
+     * panel with the theme's dots: a black bar over the game's top-left corner; the owner asked for it transparent) */
     char t[40], f[16];
     ov_fps_text(t, sizeof t, f, sizeof f);
     const float px = (float)S(17), tw = ov_fps_w(t, px);
-    ov_text_raw(c, &F_MED, t, (float)S(12), (float)S(23), px, C_CYAN, tw + 2);
+    ov_text_outlined(c, &F_MED, t, (float)S(12), (float)S(23), px, C_CYAN, tw + 2);
     if (f[0]) {   /* the fast-forward's mark after a gap */
         const float fw = ov_fps_w(f, px);
-        ov_text_raw(c, &F_MED, f, (float)S(12) + tw + (float)S(14), (float)S(23), px, C_LIGHT, fw + 2);
+        ov_text_outlined(c, &F_MED, f, (float)S(12) + tw + (float)S(14), (float)S(23), px, C_LIGHT, fw + 2);
     }
 }
 void bmenu_fps(int fps_x10, int ff) { of_val = fps_x10; of_ff = ff; }
@@ -1607,10 +1622,10 @@ int bmenu_overlay(uint32_t *px, int pitch, int w, int h) {
     if (of_val >= 0) {   /* the FPS counter, under the pop-ups and the pill */
         if (of_val != of_built || of_ff != of_built_ff || w != of_for_w || of_game != of_built_game) {
             canvas probe = { 0, w, strip, sc }, *c = &probe;
-            /* the card as long as its words: 12 before them and 12 after, and the fast-forward's mark after a gap of
-             * 14. (Until 2026-12-19 a fixed length whatever the numbers: 118 at a 640-wide panel for "60.0 FPS", 210
-             * with the mark at its far end, 280 with both rates: a 336-pixel bar on the RG DS Plus's 1024-wide panel,
-             * over the game's own top-left corner.) */
+            /* its box as long as its words: 12 before them and 12 after (the outline within), and the fast-forward's mark
+             * after a gap of 14. (Until 2026-12-19 a card of a fixed length whatever the numbers: 118 at a 640-wide panel
+             * for "60.0 FPS", 210 with the mark at its far end, 280 with both rates: a 336-pixel bar on the RG DS Plus's
+             * 1024-wide panel, over the game's own top-left corner; a card still, as long as its words, until 2026-12-20.) */
             char t[40], f[16];
             ov_fps_text(t, sizeof t, f, sizeof f);
             const float px = (float)S(17);
