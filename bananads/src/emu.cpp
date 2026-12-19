@@ -885,6 +885,17 @@ bool Emu::load_rom(const std::string& path) {
         else if (v == "off") setenv("MELONDS_JIT_TSREG", "0", 1);
     }
 
+    // jit.budget=on|off sets MELONDS_JIT_BUDGET (melonDS BUDGET: the cycle budget in a register across blocks —
+    // the exit check is the sign of w28, no StopExecution check and no Timestamp work at an exit; StopExecution
+    // is sampled at the dispatch and after every C call, forced when the loop would have to serve it; implies
+    // jit.tsreg), read as the JIT compiler is created; unset, the environment decides (default off: experimental,
+    // not finished — measure before turning it on)
+    {
+        const std::string v = cfg_.str("jit.budget", "");
+        if (v == "on") setenv("MELONDS_JIT_BUDGET", "1", 1);
+        else if (v == "off") setenv("MELONDS_JIT_BUDGET", "0", 1);
+    }
+
     // jit.entry_x26=on|off: off sets MELONDS_JIT_NOENTRYX26=1, on unsets it (melonDS patch 0040: ARM_Dispatch sets the
     // fast memory base in x26, so blocks have no entry prologue; read as the JIT compiler is created; default on)
     {
