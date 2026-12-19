@@ -25,7 +25,9 @@ W-buffer) from one device run.
 
 ## Not run yet - the measurement plan
 
-g2-a3's: mkbench MKDS 4x none with gpu3d=gl and gpu3d_finish=1, `render.gpu3d_sort=0` as the A/B, LOOKED at the
+g2-a3's: mkbench MKDS 4x none with gpu3d=gl and gpu3d_finish=1 (with `render.gpu3d_mesa_debug=perf` Mesa's
+shader-compile and pass-timing output lands in `<logdir>/gpu3d-mesa.log`: stderr is redirected at GL setup),
+`render.gpu3d_sort=0` as the A/B, LOOKED at the
 race grid + translucent item boxes + kart shadows, HG grass and Golden Sun pictures, the tap gate (mktap 4x vs
 tapref-2x), and a 3-minute thermal with FF held (FF throughput target: 2.5-3x emulation speed at 4x, which is
 what GammaOS's melonDS-nano shows on Zelda). Expected signal: opaque well under 10 ms with draws in the tens.

@@ -71,7 +71,16 @@ Egl E;
 
 // the GL thread: a surfaceless GLES 3.1 context of its own (the presenter's shader context, if any, is separate)
 bool GpuRenderer3D::GlSetup() {
-    if (!MesaDebug.empty()) setenv("PAN_MESA_DEBUG", MesaDebug.c_str(), 1);
+    if (!MesaDebug.empty()) {
+        setenv("PAN_MESA_DEBUG", MesaDebug.c_str(), 1);
+        // Mesa's shader-compile and perf output goes to stderr, which the launcher sends to the console and
+        // mkbench never sees (G1's 14:55 lesson); a file beside the log keeps it with the run
+        if (const char* dir = getenv("BANANADS_LOGDIR")) {
+            const std::string p = std::string(dir) + "/gpu3d-mesa.log";
+            if (!freopen(p.c_str(), "w", stderr))
+                Platform::Log(Platform::LogLevel::Warn, "[gpu3d] no mesa stderr file %s\n", p.c_str());
+        }
+    }
     E.lib = dlopen("libEGL.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!E.lib) { Platform::Log(Platform::LogLevel::Error, "[gpu3d] no libEGL.so.1\n"); return false; }
     E.GetProc = (PFNEGLGETPROCADDRESSPROC)dlsym(E.lib, "eglGetProcAddress");
