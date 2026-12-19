@@ -2061,14 +2061,14 @@ int run_kms(Emu& emu, const Config& cfg) {
     // that has to be drawn whatever (a savestate's, the menu's, a display capture's) waits for the frames before it
     // (Emu::wait_render), so its first line still asks for its own 3D rows during its own frame
     const bool ff_idle = ff_draw_can && cfg.str("kms.ff_render", "idle") == "idle";
-    // kms.autoskip (off): the same at normal speed. Without it a frame whose drawing the render threads can't finish
+    // kms.autoskip (on): the same at normal speed. Without it a frame whose drawing the render threads can't finish
     // before the next one waits for them (render.2d_lazy's fence), and the game runs slow: at 4x in heavy scenes the
     // panels show 30 frames a second and the game runs at half speed. With it a frame is drawn only while the 2D
     // thread has nothing left to draw and the last drawn frame is 0.9 of a refresh old (so an emulator that keeps
     // up draws every frame, as before); the others are emulated without being drawn, as fast-forward's are: the
     // game keeps its speed and the panels show fewer, evenly spread frames (about 30 a second there). Not with
     // kms.lowlat or run-ahead
-    const bool autoskip = ff_idle && !lowlat && ra_n == 0 && cfg.flag("kms.autoskip", false);
+    const bool autoskip = ff_idle && !lowlat && ra_n == 0 && cfg.flag("kms.autoskip", true);
     if (ff_draw_can)
         Log(LogLevel::Info, "[kms] ff_render: %s\n", ff_idle ? "a frame is drawn while the 2D thread is idle; the others wait for nothing" :
                                                               "every frame's end waits for the frame before's drawing");
