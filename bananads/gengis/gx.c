@@ -91,6 +91,8 @@ int gx_stats;
 __thread unsigned long gx_px_opa, gx_px_trl, gx_lines;
 int gx_zva;
 int gx_trim = 1;
+int gx_skipid;                          /* render.gengis_skipid: a unit no translucent polygon reaches skips its id memset */
+__thread unsigned long gx_idskip;       /* (render.gengis_stats: those units a frame, summed over the threads) */
 /* rast.c's (RAST_STATS: the opaque pixels written, which fused.c counts when it is set) */
 int rast_stats;
 unsigned long st_written, st_covered;
@@ -439,14 +441,29 @@ void gx_render_bin(const gx_frame *f, unsigned bin, uint32_t *out)
     }
     if (defer) defer_flush(&layout_gx, H->ctx);
     if (f->ntranslucent) {
-        if (gx_lazy_on) { memset(gx_lzid, 0, sizeof gx_lzid); gx_lzid_on = 1; }   /* (the ids too: 64 bytes a chunk) */
-        else memset(H->ctx + GX_ID, 0xff, GX_CL * GX_W);
-        for (unsigned i = nopa; i < f->npolys; i++) {
-            const uint32_t y = yr[i];
-            if ((y >> 16) <= bin_top || (y & 0xffff) >= bin_bot) continue;
-            gx_polygon(H, &f->polys[i], bin_top, bin_bot, lb, f->d3, 0, 0, wtop, wbot);
+        /* render.gengis_skipid: a unit no translucent polygon reaches (the loop's own test below) never reads its
+         * translucent-id bytes: the only readers are a translucent batch's "same id" test (the kernels' did, the
+         * scalar line_px's and the quirk's tail_id), and they run in this loop. So the 0xff memset of the id plane,
+         * which proofs the ids against a previous unit's values, is skipped for it: whatever the bytes hold is never
+         * loaded, and the next unit that does have translucent polygons memsets first (render.gengis_stats counts
+         * the units a frame: with the setting off, where the memset would be skipped) */
+        int hastrl = 0;
+        if (gx_skipid || gx_stats)
+            for (unsigned i = nopa; i < f->npolys; i++) {
+                const uint32_t y = yr[i];
+                if ((y >> 16) > bin_top && (y & 0xffff) < bin_bot) { hastrl = 1; break; }
+            }
+        if (!hastrl && gx_stats) gx_idskip++;
+        if (hastrl || !gx_skipid) {
+            if (gx_lazy_on) { memset(gx_lzid, 0, sizeof gx_lzid); gx_lzid_on = 1; }   /* (the ids too: 64 bytes a chunk) */
+            else memset(H->ctx + GX_ID, 0xff, GX_CL * GX_W);
+            for (unsigned i = nopa; i < f->npolys; i++) {
+                const uint32_t y = yr[i];
+                if ((y >> 16) <= bin_top || (y & 0xffff) >= bin_bot) continue;
+                gx_polygon(H, &f->polys[i], bin_top, bin_bot, lb, f->d3, 0, 0, wtop, wbot);
+            }
+            gx_lzid_on = 0;
         }
-        gx_lzid_on = 0;
     }
     if (gx_lazy_on) {   /* (the resolve and the output read the bin's lines; edge marking also the two context lines) */
         if ((f->d3 >> 5) & 1) gx_lazy_finish(H, 0, GX_CL - 1);

@@ -49,6 +49,7 @@ public:
     static int Reuse;  // render.gengis_reuse: a bin with the last rendered frame's inputs is copied (BinKeys); 2: rendered
                        // and compared with the copy (a check: [gengis] lines and the stats' "checked bad")
     static int Trim;  // render.gengis_trim: opaque polygons skip the bins' context lines when edge marking is off
+    static int SkipId;  // render.gengis_skipid: units no translucent polygon reaches skip the translucent-id memset
     static int Zva;  // render.gengis_zva: dc zva before the clear's and the 2x output's stores (same bytes)
     static int TexInval;  // render.gengis_texinval: 1 (blocks) drops only the textures whose VRAM changed, 0 all
     static int HrNeon;  // render.gengis_hrneon: decal/toon/highlight polygons on NEON batches (hrneon.c); -1: at 3x and 4x
@@ -140,7 +141,7 @@ private:
     size_t StaleBytes = 0;
     std::unordered_map<uint64_t, std::unique_ptr<Texture>> Stale;  // dropped decodes (GetTexture's same-content test)
     void InvalidateTextures(const uint64_t* texdirty, const uint64_t* paldirty, bool tex, bool pal);
-    std::atomic<uint64_t> StBinNs{0}, StBinMax{0}, StLastNs{0}, StPxOpa{0}, StPxTrl{0}, StPolyLines{0};
+    std::atomic<uint64_t> StBinNs{0}, StBinMax{0}, StLastNs{0}, StPxOpa{0}, StPxTrl{0}, StPolyLines{0}, StIdSkip{0};
     uint64_t StConvNs = 0, StDecNs = 0, StDecoded = 0, StDecTexels = 0, StOpa = 0, StTrl = 0, StWaitNs = 0, StStartNs = 0;
     unsigned long StClears = 0, StFrames = 0, StRendered = 0;
 

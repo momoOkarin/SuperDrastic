@@ -90,6 +90,8 @@ extern int gx_defer;                    /* deferred shading of opaque polygons (
 extern int gx_stats;                    /* render.gengis_stats: count the span pixels (per thread: gx_px_*) */
 extern __thread unsigned long gx_px_opa, gx_px_trl, gx_lines;
 extern int gx_trim;                     /* render.gengis_trim: opaque polygons skip the bins' context lines without edge marking */
+extern int gx_skipid;                   /* render.gengis_skipid: a unit no translucent polygon reaches skips its id memset */
+extern __thread unsigned long gx_idskip; /* (render.gengis_stats: those units a frame, summed over the threads) */
 extern int gx_lazy;                     /* render.gengis_lazy: the bin context cleared 64 pixels at a time when a polygon reaches them */
 extern int gx_brk3;            /* render.gengis_units_low's unit lines at 3x (0: off): translucent batches end there */
 extern __thread unsigned gx_brk; extern __thread int gx_brk_lb;
