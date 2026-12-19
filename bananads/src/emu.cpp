@@ -1184,6 +1184,9 @@ bool Emu::load_rom(const std::string& path) {
     // core.fast_adpcm: with core.fast_samples, RunSamples's ADPCM takes the note's start, the loop's wrap and the end
     // in registers too, the FIFO refill the one call out (exact; off this round)
     nds_->SPU.SetFastADPCM(cfg_.flag("core.fast_adpcm", false));
+    // core.rtc_lazy: the RTC's 32768 Hz tick scheduled only at the ticks whose effects can be seen, everything else
+    // caught up when the RTC is touched (exact; off this round)
+    nds_->RTC.Lazy = cfg_.flag("core.rtc_lazy", false);
 
     RendererSettings rs{};
     rs.ScaleFactor = 1;
