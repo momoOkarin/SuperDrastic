@@ -3,7 +3,7 @@
 Bench: ~/mk4x/tools/mkbench.sh (race.mst Figure-8 grid + kms.input A/steer v1, 40 s, SETTLE 4, user settings + explicit
 scale; MKDS's per-game card setting is 3x). Base build ~/mk4x/obj/base = b4c6c67 + kms.input (mk4x/bench a8941d6).
 
-## G2-perf round (2026-12-20, branch mk4x/G2-perf, no device runs)
+## G2-perf round (2026-12-20, branch mk4x/G2-perf; first device runs the same night - see docs/mk4x/G2-perf.md "First device runs")
 
 Branch = integ cb3cb69 + G2's two commits (2b17937, e7a9eb3) + five of this round (sort, attribute target, FF skip,
 Mesa stderr, the GlShutdown variant-array fix); also merged integ into the branch, and a copy lives on the fork

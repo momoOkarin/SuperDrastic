@@ -37,6 +37,27 @@ done (J3 0341-0346, J4 0361, gains measured small), superblocks measured not wor
 throughput, so those JIT items are FF items too - the first on-device bench session should run the ablation
 benchmark (`--benchmark N`) once with this branch to pick which of them pays for the next round.
 
+## First device runs (2026-12-20 night, Pokémon White in-game, RG DS Plus, this branch)
+
+The branch built for aarch64 on a WSL cross rig (bootlin stable-2025.08 gcc, a64root/a64libs sysroot, real Khronos
+EGL/GLES headers; the distro cross gcc's glibc 2.43 libm was too new for the device's 2.41 - bootlin's is fine)
+and ran on the handheld over SSH (logs: g2-perf-patches/device-logs/ next to the patches):
+
+- **The whole GL path works on the device**: surfaceless EGL 1.5 on Panfrost (GLES 3.1, Mesa 25.0.7), the
+  dma-heap zero-copy rows (read-back 0.4-0.7 ms), 4x, and the game boots straight into gameplay from its
+  resume state.
+- **The FF skip works**: `emu wait 0.001 ms` - the emulator's thread never touches the GPU while FF runs.
+- **Sort A/B (same scene, gpu3d_finish=1)**: opaque **41.2-49.7 ms -> 29.7-33.5 ms (-25-35 %)**, draws
+  **75-117 -> 26-63**. `wbuffer 1` - Pokémon White uses W-buffering, so the fragment's gl_FragDepth kills
+  early-Z and the opaque phase is almost certainly dominated by that (next-step (d) confirmed as the lever).
+- Pokémon White at 4x is otherwise **CPU-bound at ~15 fps**: the Banana 2D engine's per-frame 4x work is the
+  limit, not the GPU (gpu wait 41-48 ms < the 67 ms frame). The GPU phase lines also sit well over g2-a3's
+  scene, so MKDS's race (the mkbench game) remains the comparable benchmark.
+- FF at Max reached only the emulation's own ceiling (~15 fps) here, because the draw-skipping rules
+  (kms.ff_render/ff_draw/autoskip, the 0.8.0.5 BananaOS-side patches) are **not in this branch** - with them,
+  the FF loop skips most of the 4x 2D work, which is exactly the part that binds. Bringing that patch series
+  onto this branch is the next step for the FF target.
+
 ## Not run yet - the measurement plan
 
 g2-a3's: mkbench MKDS 4x none with gpu3d=gl and gpu3d_finish=1 (with `render.gpu3d_mesa_debug=perf` Mesa's
