@@ -2033,9 +2033,10 @@ int run_kms(Emu& emu, const Config& cfg) {
         dp.close();
         return 1;
     }
-    // kms.ff_draw (refresh|half|every|<N>; the default 4): which frames fast-forward draws (src/ffdraw.h): only the frame about to be
-    // shown, at most one a refresh (the default), one every two refreshes, one every N of them, or every frame as
-    // before. It needs the Banana 2D engine (and Gengis for the 3D); with another renderer every frame is drawn
+    // kms.ff_draw (refresh|half|every|<N>; the default 4): which frames fast-forward draws (src/ffdraw.h): only the frame
+    // about to be shown, at most one a refresh, one every two refreshes, one every N of them (while the emulator can't
+    // keep up with kms.ff_speed: below, at the frame's decision), or every frame as before. It needs the Banana 2D
+    // engine (and Gengis for the 3D); with another renderer every frame is drawn
     const std::string ff_draw_text = cfg.str("kms.ff_draw", "4");
     const double ff_draw_n = ff_draw_refreshes(ff_draw_text);
     const FfDraw ff_draw_mode = ff_draw_of(ff_draw_text);
@@ -2043,11 +2044,14 @@ int run_kms(Emu& emu, const Config& cfg) {
     const bool ff_draw_can = ff_draw_mode != FfDraw::Every && emu.set_draw_frame(true);
     const bool ff_lazy_3d = ff_draw_can && emu.set_lazy_3d(false);
     if (ff_draw_can) {
-        Log(LogLevel::Info, "[kms] ff_draw: fast-forward draws %s%s\n",
+        const std::string ff_draw_rule =
             ff_draw_mode == FfDraw::Half
-                ? (ff_draw_n > 0 ? "one frame every " + std::to_string((long)ff_draw_n) + " refreshes"
-                                : std::string("one frame every two refreshes"))
-                : std::string("one frame a refresh"),
+                ? (ff_draw_n > 0 ? "one frame every " + std::to_string((long)ff_draw_n) +
+                                      " refreshes while the emulator can't keep up with kms.ff_speed, else one a refresh"
+                                : std::string("one frame every two refreshes while the emulator can't keep up with "
+                                              "kms.ff_speed, else one a refresh"))
+                : std::string("one frame a refresh");
+        Log(LogLevel::Info, "[kms] ff_draw: fast-forward draws %s%s\n", ff_draw_rule.c_str(),
             ff_lazy_3d ? "" : " (the 3D picture of every frame is still drawn: not Gengis)");
     } else if (ff_draw_mode != FfDraw::Every)
         Log(LogLevel::Info, "[kms] ff_draw: not with this renderer: every frame is drawn\n");
@@ -2375,6 +2379,7 @@ int run_kms(Emu& emu, const Config& cfg) {
         bool ff_force = false;       // ...and that the next one must be drawn (a savestate, a format change, the menu)
         long long ff_frame_us = 0;  // kms.ff_sound: the last frame's start while fast-forwarding
         double ff_ema = 0.0;        // ... and the speed its frames run at (1: 60 a second), smoothed
+        bool ff_starved = true;     // kms.ff_draw=<N>: fast-forward can't keep up with kms.ff_speed (so its drawn frames are spaced)
         long emu_frames = 0;
         long pl_moves = 0;   // kms.pace_phase: times the schedule was moved
         const std::vector<KmsPress> script = kms_parse_input(cfg.str("kms.input", ""));
@@ -2469,7 +2474,7 @@ int run_kms(Emu& emu, const Config& cfg) {
             }
             if (const int f = g_ff.load(std::memory_order_relaxed); f != ff) {
                 ff = f;
-                ff_frame_us = 0, ff_ema = 0.0;
+                ff_frame_us = 0, ff_ema = 0.0, ff_starved = true;
                 pace.set_speed(ff ? ff : 1);  // (Max: 99 times as often, i.e. no wait at all in practice)
                 if (ff_lazy_3d) emu.set_lazy_3d(ff != 0 || autoskip);  // (kms.ff_draw: 3D frames start when a line asks for them)
                 if (ff_idle) emu.set_lazy_idle(ff != 0 || autoskip);   // (kms.ff_render=idle: a frame that draws nothing waits for nothing)
@@ -2532,29 +2537,39 @@ int run_kms(Emu& emu, const Config& cfg) {
             }
             const auto work0 = std::chrono::steady_clock::now();  // (cpugov.tail: the frame's work, to its publish)
             const long long t_start = now_us();
-#ifdef BANANADS_ALSA
             if (ff) {
                 // kms.ff_sound: the speed the emulator's frames run at, for the sound thread's time stretch (frames a
                 // second against the DS's 60; the panel-paced 60.002 is 1.00003). Smoothed over about 6 frames, so
-                // one late frame (a savestate, a slow scene) barely moves it.
+                // one late frame (a savestate, a slow scene) barely moves it. kms.ff_draw reads it too (below)
                 if (ff_frame_us) {
                     const double dt = (t_start - ff_frame_us) * 1e-6;
                     if (dt > 0.0005 && dt < 0.1) {
                         const double inst = std::clamp(1.0 / (dt * 60.0), 0.25, 12.0);
                         ff_ema = ff_ema > 0.0 ? ff_ema + 0.15 * (inst - ff_ema) : inst;
+#ifdef BANANADS_ALSA
                         alsa_ff_rate(snd, ff_ema);
+#endif
                     }
                 }
                 ff_frame_us = t_start;
             }
-#endif
             // kms.ff_draw: fast-forward draws only the frame that is about to be shown (src/ffdraw.h). A frame is
             // always drawn when something reads its picture back: the first one, a savestate, the menu, a format
             // change, and while the game has a display capture running or armed. (kms.autoskip: the same rule at
             // normal speed, where only the render threads being busy leaves a frame undrawn)
+            // kms.ff_draw=<N> spaces the drawn frames only while the emulator can't keep up with the speed asked for:
+            // it starts out taken as behind (the first frames are spaced), stops being so once its smoothed speed
+            // reaches 95% of kms.ff_speed's, and is again under 85% of it. A light game that reaches 2x with a frame a
+            // refresh keeps it. At normal speed the spacing is always one frame a refresh: kms.ff_draw is fast-forward's
+            if (ff && ff_ema > 0.0) ff_starved = ff_starved ? ff_ema < 0.95 * ff : ff_ema < 0.85 * ff;
+            const long long ff_spacing =
+                ff ? (ff_draw_mode != FfDraw::Refresh && ff_starved
+                          ? ff_draw_us
+                          : ff_draw_every_us(FfDraw::Refresh, dp.period_us))
+                   : ff_draw_every_us(FfDraw::Refresh, dp.period_us);
             const bool skipping = ff != 0 || autoskip;   // frames may be left undrawn because the render threads are busy
-            bool draw = !ff_draw_can || ff_draw_frame(ff_draw_mode, skipping, t_start, ff_last_draw, ff_draw_us,
-                                                     ff_force, emu.capture_pending());
+            bool draw = !ff_draw_can || ff_draw_frame(ff ? ff_draw_mode : FfDraw::Refresh, skipping, t_start, ff_last_draw,
+                                                     ff_spacing, ff_force, emu.capture_pending());
             if (draw && skipping && ff_idle) {
                 // (kms.ff_render=idle: drawn while the 2D thread has nothing left, else emulated without drawing below;
                 // a frame that has to be drawn whatever waits for the frames before it, as every frame's end used to)
