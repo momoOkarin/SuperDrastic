@@ -2,6 +2,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -76,6 +77,10 @@ int run_headless(Emu& emu, const Config& cfg) {
     // headless.reload_at: after this frame, save the state to slot 3 and load it straight back (tests the savestate
     // path: the run should go on as if nothing happened)
     const long reload = cfg.num("headless.reload_at", -1);
+    // headless.undraw_every: (tests) N: every frame but each Nth is run with its lines not drawn (Emu::set_draw_frame
+    // (false)), as kms.ff_draw leaves fast-forward's frames; what a display capture reads is made all the same
+    // (render.cap_native). 0 or 1 (the default): every frame is drawn. The hashes are taken after every frame
+    const long undraw = cfg.num("headless.undraw_every", 0);
     // headless.audio_dump=<file>: the raw stereo s16 samples the SPU hands the frontend (SPU::ReadOutput), so two
     // builds' audio compares byte for byte with cmp
     const std::string adump = cfg.str("headless.audio_dump", "");
@@ -98,6 +103,8 @@ int run_headless(Emu& emu, const Config& cfg) {
     }
     // render.2d_lazy (on): the 2D thread may finish a frame during the next one; top()/bottom() wait for it
     if (cfg.flag("render.2d_lazy", true)) emu.set_lazy_2d(true);
+    // (headless.undraw_every: as frontend=kms has it with kms.ff_draw: a 3D frame starts when a line asks for it)
+    if (undraw > 1) emu.set_lazy_3d(true);
     double worst_w = 1e9, worst_f = 0;
     long worst_at = 0;
     // runahead=N (Emu::run_ahead): each frame run N frames ahead and undone, as frontend=kms does; the dumps show the
@@ -107,6 +114,10 @@ int run_headless(Emu& emu, const Config& cfg) {
     std::vector<uint32_t> pic[2];
     const std::string rhash = cfg.str("headless.ram_hash", "");
     FILE* hf = rhash.empty() ? nullptr : fopen(rhash.c_str(), "w");
+    // headless.vram_hash=<file>: the same with a hash of the video memory (the VRAM banks, the palette, OAM) after
+    // the frame: what a display capture wrote is in it
+    const std::string vhash = cfg.str("headless.vram_hash", "");
+    FILE* vf = vhash.empty() ? nullptr : fopen(vhash.c_str(), "w");
     long ra_done = 0;
     double ra_save = 0, ra_load = 0;
     for (; done < frames && !emu.stopped(); done++) {
@@ -118,7 +129,9 @@ int run_headless(Emu& emu, const Config& cfg) {
             emu.set_keys(keys);
         }
         if (!ring.empty()) emu.draw_into(ring[done % 4 * 2].data(), ring[done % 4 * 2 + 1].data());
+        if (undraw > 1 && (done + 1) % undraw != 0) emu.set_draw_frame(false);
         emu.run_frame();
+        emu.set_draw_frame(true);
         if (ahead) {
             const size_t px = (size_t)256 * 192 * emu.scale() * emu.scale();
             const bool ran = emu.run_ahead(ahead, nullptr, [&] {
@@ -133,6 +146,19 @@ int run_headless(Emu& emu, const Config& cfg) {
             const uint64_t* r = (const uint64_t*)emu.main_ram();
             for (uint32_t i = 0; i < emu.main_ram_size() / 8; i++) h = (h ^ r[i]) * 1099511628211ULL;
             fprintf(hf, "%ld %016llx\n", done + 1, (unsigned long long)h);
+        }
+        if (vf) {
+            const uint8_t* p[12];
+            size_t n[12];
+            const size_t k = emu.video_memory(p, n, 12);
+            uint64_t h = 1469598103934665603ULL;
+            for (size_t j = 0; j < k; j++)
+                for (size_t i = 0; i + 8 <= n[j]; i += 8) {
+                    uint64_t v;
+                    memcpy(&v, p[j] + i, 8);
+                    h = (h ^ v) * 1099511628211ULL;
+                }
+            fprintf(vf, "%ld %016llx\n", done + 1, (unsigned long long)h);
         }
         for (int n; (n = emu.audio(snd.data(), 4096)) > 0;)  // drain it, as a sound device would
             if (af) fwrite(snd.data(), sizeof(int16_t) * 2, n, af);
@@ -156,6 +182,7 @@ int run_headless(Emu& emu, const Config& cfg) {
     }
     if (af) fclose(af);
     if (hf) fclose(hf);
+    if (vf) fclose(vf);
     if (ahead)
         Log(LogLevel::Info, "[headless] run-ahead %d: %ld of %ld frames, snapshot %.1f MB, save %.2f ms, load %.2f ms on average\n",
             ahead, ra_done, done, emu.runahead_bytes() / 1048576.0, ra_done ? ra_save / ra_done : 0.0,

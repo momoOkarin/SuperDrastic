@@ -1189,6 +1189,13 @@ bool Emu::load_rom(const std::string& path) {
     // render.cap_unit_a: unit A goes onto the emulator's thread for display capture only when the capture reads unit A's
     // 2D line (source A = the graphics screen); a capture of the 3D layer or of VRAM/main memory alone leaves it on the 2D thread (off by default: no game measured that captures that way)
     melonDS::BananaCapNeedA = cfg_.flag("render.cap_unit_a", false);
+    // render.cap_native (on): with the 2D thread, display capture's unit A lines are drawn natively on the emulator's
+    // thread, by a second renderer of unit A that reads GPU's memory; unit A's lines for the screen stay the 2D
+    // thread's, and a frame that isn't drawn (kms.ff_draw) makes the captured lines alone. Before, the whole hi-res
+    // line was drawn on the emulator's thread after the 2D thread was drained: at 4x in Zelda: Phantom Hourglass and
+    // Metroid Prime Hunters, which capture every frame, 52-67% of that thread, 39-46 emulated frames a second at
+    // normal speed and none of fast-forward's gain
+    melonDS::BananaCapNative = cfg_.flag("render.cap_native", true);
     // render.2d_hires_shown: at 2x, unit A's quarters 1-3 composited only on lines whose display mode shows unit A (on)
     melonDS::BananaHiresShown = cfg_.flag("render.2d_hires_shown", true);
 #else
@@ -1294,6 +1301,10 @@ bool Emu::load_rom(const std::string& path) {
     // render.2d_test_delay (tests only, default 0): the 2D thread sleeps this many microseconds after each job, so that
     // it falls behind and the job ring and the copy log fill: the checks then reach their full paths
     if (banana2d) banana_->SetTestDelay((u32)cfg_.num("render.2d_test_delay", 0));
+    // render.cap_verify (tests, default off): display capture's lines the way they were drawn before render.cap_native,
+    // and the native line against quarter 0 of them, counted with render.2d_verify's ("cap-native")
+    if (banana2d) banana_->SetCapNative(melonDS::BananaCapNative);
+    if (banana2d) banana_->SetCapVerify(cfg_.flag("render.cap_verify", false));
     if (banana2d && cfg_.flag("render.2d_thread", scale_ >= 2)) banana_->SetThreaded2D(true);
     // render.2d_kick: how many jobs (a frame has 383: 192 lines, 191 sprite lines) go to the 2D thread before it is
     // woken; a wake of the sleeping thread is a futex call on the emulator's thread (16 was the old fixed batch)
@@ -1508,6 +1519,17 @@ void Emu::release_touch() { nds_->ReleaseScreen(); }
 const uint8_t* Emu::main_ram() const { return nds_->MainRAM; }
 const uint8_t* Emu::dtcm() const { return nds_->ARM9.DTCM; }
 uint32_t Emu::main_ram_size() const { return nds_->MainRAMMask + 1; }
+size_t Emu::video_memory(const uint8_t** ptrs, size_t* sizes, size_t max) const {
+    size_t k = 0;
+    for (int b = 0; b < 9 && k < max; b++) {
+        ptrs[k] = nds_->GPU.VRAM[b];
+        sizes[k] = nds_->GPU.VRAMMask[b] + 1;
+        k++;
+    }
+    if (k < max) { ptrs[k] = nds_->GPU.Palette; sizes[k] = sizeof(nds_->GPU.Palette); k++; }
+    if (k < max) { ptrs[k] = nds_->GPU.OAM; sizes[k] = sizeof(nds_->GPU.OAM); k++; }
+    return k;
+}
 void Emu::cpu_regs(int cpu, uint32_t r[17]) const {
     const ARM& a = cpu == 0 ? (const ARM&)nds_->ARM9 : (const ARM&)nds_->ARM7;
     memcpy(r, a.R, 16 * 4);
@@ -1602,6 +1624,14 @@ bool Emu::capture_pending() const {
     // (CaptureEnable is set from CaptureCnt's bit 31 at VCount 0 and cleared at 192: the bit covers a frame that
     // is about to start capturing)
     return nds_ && (nds_->GPU.CaptureEnable || (nds_->GPU.CaptureCnt & (1u << 31u)));
+}
+
+bool Emu::cap_native() const {
+#ifdef BANANADS_2D
+    return banana_ && banana_->CapNativeOn();
+#else
+    return false;
+#endif
 }
 
 bool Emu::frame_fence(uint32_t& fence) const {

@@ -41,6 +41,10 @@ BananaRenderer::BananaRenderer(melonDS::NDS& nds)
 {
     Rend2D_A = std::make_unique<BananaRenderer2D>(GPU.GPU2D_A, *this);
     Rend2D_B = std::make_unique<BananaRenderer2D>(GPU.GPU2D_B, *this);
+    // (render.cap_native) the second renderer of unit A, for display capture: GPU's memory, native lines (HiN 1:
+    // nothing composited per quarter)
+    Rend2D_A0 = std::make_unique<BananaRenderer2D>(GPU.GPU2D_A, *this);
+    Rend2D_A0->HiN = 1;
 }
 
 BananaRenderer::~BananaRenderer()
@@ -1308,7 +1312,11 @@ void BananaRenderer::DrawScanline(u32 line)
     // palettes and OAM keep what they had and GPU's dirty sets keep what changed; the next drawn frame's first
     // line derives them all at once. Nothing is pending here: every scanline that prepared a merged job is
     // followed by its sprite line in the same HBlank
-    if (!DrawFrame)
+    // (render.cap_native: a line a display capture covers is made all the same in a frame that isn't drawn, for the
+    // capture alone: the capture writes VRAM at the line's time)
+    const bool native = CapNative && !CapVerify;
+    const bool capLine = native && Thread2D && GPU.CaptureEnable && GPU.VCount < CaptureHeight();
+    if (!DrawFrame && !capLine)
         return;
     if (!Thread2D)
     {
@@ -1322,10 +1330,36 @@ void BananaRenderer::DrawScanline(u32 line)
     // capture reads them)
     SetAInPlace(CaptureNeedsA(GPU.VCount));
 
+    if (!DrawFrame)
+    {
+        // (render.cap_native) a frame that isn't drawn, a capture on: only what the capture reads. Unit A's registers
+        // are prepared as for a job (the line's side effects, GPU's flats made coherent, the changes of its memory
+        // written to the log: a job at VBlank applies them); unit B's stay for the next drawn frame
+        StatCapOnly++;
+        if (AInPlace)
+        {
+            // the 3D layer's native line when this line composites it, or the capture reads the 3D layer alone:
+            // GetLine starts the frame's 3D (Gengis) and waits for its rows, so not when nothing reads them
+            const bool need3d = ((GPU.GPU2D_A.DispCnt & (1u<<3)) && (!Banana2DFast || (GPU.GPU2D_A.LayerEnable & 1))) ||
+                                (GPU.CaptureCnt & (1u<<24));
+            u32* l3d = need3d ? Rend3D->GetLine(GPU.VCount) : nullptr;
+            CaptureLineA(GPU.VCount, nullptr, l3d, l3d);
+        }
+        else
+        {
+            // a capture of the 3D layer and/or source B: unit A isn't read
+            Output3D = Rend3D->GetLine(GPU.VCount);
+            DoCapture(GPU.VCount);
+        }
+        CapLogged = true;
+        return;
+    }
+
     Job& job = NewJob();
     u32* line3d;
     PrepareScanlineJob(job, line, line3d);
-    job.OnlyB = AInPlace;
+    // (render.cap_native: unit A's line for the screen is the 2D thread's in a captured frame too)
+    job.OnlyB = AInPlace && !native;
     // render.2d_merge: GPU::StartHBlank prepares the next sprite line right after this one (line < 191): that goes
     // into this job, which is handed over then. Not while display capture is on (capture's lines go as before)
     if (Merging && line < 191 && !AInPlace && !GPU.CaptureEnable)
@@ -1341,7 +1375,19 @@ void BananaRenderer::DrawScanline(u32 line)
         StatInPlace++;
         if (job.Line < 192)
         {
+            if (native)
+            {
+                // (render.cap_native: the native line for the capture; the hi-res line is drawn by the 2D thread)
+                CaptureLineA(job.Line, &job.Regs[0], job.Q3D[0], line3d);
+                return;
+            }
             static_cast<BananaRenderer2D&>(*Rend2D_A).DrawScanlineFrom(job.Line, job.Regs[0], job.Q3D[0], Quarter ? job.Q3D : nullptr);
+            if (CapVerify)
+            {
+                // (render.cap_verify: the same line by the second renderer, against quarter 0 of this one)
+                Rend2D_A0->DrawScanlineFrom(job.Line, job.Regs[0], job.Q3D[0], nullptr, CapLine);
+                Banana2DVerifyCount(6, memcmp(CapLine, Output2D[0], sizeof(CapLine)) == 0);
+            }
             if (job.ScreensEnabled)
                 EmitA(job.DstA, job.Regs[0].DispCnt, job.BrightnessA, job.HasDisplay ? job.Display : nullptr, job.Px16);
             else
@@ -1387,6 +1433,13 @@ void BananaRenderer::SetAInPlace(bool on)
 {
     if (on == AInPlace)
         return;
+    if (CapNative && !CapVerify)
+    {
+        // (render.cap_native: the capture's line is the second renderer's, from GPU's memory; unit A's copies stay
+        // the 2D thread's alone, nothing is written to them here, and the line cache keeps its generation)
+        AInPlace = on;
+        return;
+    }
     auto& a = static_cast<BananaRenderer2D&>(*Rend2D_A);
     if (on)
     {
@@ -1402,6 +1455,215 @@ void BananaRenderer::SetAInPlace(bool on)
         GenANoObj++;
     }
     AInPlace = on;
+}
+
+// (render.cap_native) is the sprite line of DS line `line` one a capture reads? Line 0's is prepared at VCount 262,
+// when CaptureEnable is already clear and the next frame's capture only armed (DISPCAPCNT's bit 31)
+bool BananaRenderer::SpriteLineCaptured(u32 line) const
+{
+    if (!GPU.CaptureEnable && !(line == 0 && (GPU.CaptureCnt & (1u << 31u))))
+        return false;
+    u32 cnt = GPU.CaptureCnt;
+    if (BananaCapNeedA && (((cnt >> 29) & 0x3) == 1 || (cnt & (1<<24))))
+        return false;
+    return line < CaptureHeight();
+}
+
+// (render.cap_native) unit A's native line, the one the capture reads, on the emulator's thread: the second renderer
+// draws it (`draw3d`: the 3D layer's native line, when the line composites it) from GPU's memory as it is now, with
+// the registers the first one prepared (their side effects are done, GPU's flats are coherent; what changed in unit
+// A's copies was written to the log for the 2D thread). `regs` null: a frame that isn't drawn, where nobody prepared
+// them. Then the capture: as SoftRenderer::DoCapture does it, with this line where that reads Output2D[0] and
+// `out3d` where it reads Output3D
+void BananaRenderer::CaptureLineA(u32 line, const Banana2DRegs* regs, const u32* draw3d, u32* out3d)
+{
+    BananaRenderer2D& a0 = *Rend2D_A0;
+    Banana2DRegs prepared;
+    if (!regs)
+    {
+        static_cast<BananaRenderer2D&>(*Rend2D_A).PrepareScanline(prepared);
+        regs = &prepared;
+    }
+    if (A0Stale)
+    {
+        // (a new renderer, or GPU's memory made anew: a reset, a savestate. Everything it converted is dropped)
+        Banana2DRegs all = *regs;
+        all.PalBG = all.PalOBJ = all.PalBGStale = true;
+        all.BGExtChanged = all.OBJExtChanged = true;
+        a0.DrawScanlineFrom(line, all, draw3d, nullptr, CapLine);
+        A0Stale = false;
+    }
+    else
+        a0.DrawScanlineFrom(line, *regs, draw3d, nullptr, CapLine);
+    StatCapNative++;
+    Output3D = out3d;
+    CaptureFrom(line, CapLine);
+}
+
+// (render.cap_native) the sprite line of unit A that the capture's lines composite, by the second renderer, with the
+// registers the first one prepared
+void BananaRenderer::CaptureSpritesA(u32 line, const Banana2DRegs& sregs)
+{
+    Banana2DRegs r = sregs;
+    if (A0SpritesStale || r.OAMRebuild)
+    {
+        Rend2D_A0->TakeOAM();
+        r.OAMRebuild = true;
+        A0SpritesStale = false;
+    }
+    Rend2D_A0->DrawSpritesFrom(line, r);
+}
+
+// SoftRenderer::DoCapture with the line of unit A given (GPU_Soft.cpp: it reads Output2D[0], which here is the 2D
+// thread's to write): the same bytes into VRAM
+void BananaRenderer::CaptureFrom(u32 line, const u32* srcA)
+{
+    u32 captureCnt = GPU.CaptureCnt;
+
+    u32 width, height;
+    u32 sz = (captureCnt >> 20) & 0x3;
+    if (sz == 0)
+    {
+        width = 128;
+        height = 128;
+    }
+    else
+    {
+        width = 256;
+        height = 64 * sz;
+    }
+
+    if (line >= height)
+        return;
+
+    u32 dstvram = (captureCnt >> 16) & 0x3;
+    if (!(GPU.VRAMMap_LCDC & (1<<dstvram)))
+        return;
+
+    u16* dst = (u16*)GPU.VRAM[dstvram];
+    u32 dstaddr = (((captureCnt >> 18) & 0x3) << 14) + (line * width);
+    dst += (dstaddr & 0xFFFF);
+
+    if (captureCnt & (1<<24))
+        srcA = Output3D;
+
+    u16* srcB = nullptr;
+    if (captureCnt & (1<<25))
+        srcB = GPU.DispFIFOBuffer;
+    else
+    {
+        u32 dispcnt = GPU.GPU2D_A.DispCnt;
+        u32 srcvram = (dispcnt >> 18) & 0x3;
+        if (GPU.VRAMMap_LCDC & (1<<srcvram))
+        {
+            srcB = (u16*)GPU.VRAM[srcvram];
+
+            u32 offset = line * 256;
+            if (((dispcnt >> 16) & 0x3) != 2)
+                offset += (((captureCnt >> 26) & 0x3) << 14);
+
+            srcB += (offset & 0xFFFF);
+        }
+    }
+
+    static_assert(VRAMDirtyGranularity == 512);
+    GPU.VRAMDirty[dstvram][(dstaddr * 2) / VRAMDirtyGranularity] = true;
+
+    switch ((captureCnt >> 29) & 0x3)
+    {
+    case 0: // source A
+        {
+            for (u32 i = 0; i < width; i++)
+            {
+                u32 val = srcA[i];
+
+                u32 r = (val >> 1) & 0x1F;
+                u32 g = (val >> 9) & 0x1F;
+                u32 b = (val >> 17) & 0x1F;
+                u32 a = ((val >> 24) != 0) ? 0x8000 : 0;
+
+                dst[i] = r | (g << 5) | (b << 10) | a;
+            }
+        }
+        break;
+
+    case 1: // source B
+        {
+            if (srcB)
+            {
+                for (u32 i = 0; i < width; i++)
+                    dst[i] = srcB[i];
+            }
+            else
+            {
+                for (u32 i = 0; i < width; i++)
+                    dst[i] = 0;
+            }
+        }
+        break;
+
+    case 2: // sources A+B
+    case 3:
+        {
+            u32 eva = captureCnt & 0x1F;
+            u32 evb = (captureCnt >> 8) & 0x1F;
+
+            // checkme
+            if (eva > 16) eva = 16;
+            if (evb > 16) evb = 16;
+
+            if (srcB)
+            {
+                for (u32 i = 0; i < width; i++)
+                {
+                    u32 val = srcA[i];
+
+                    u32 rA = (val >> 1) & 0x1F;
+                    u32 gA = (val >> 9) & 0x1F;
+                    u32 bA = (val >> 17) & 0x1F;
+                    u32 aA = ((val >> 24) != 0) ? 1 : 0;
+
+                    val = srcB[i];
+
+                    u32 rB = val & 0x1F;
+                    u32 gB = (val >> 5) & 0x1F;
+                    u32 bB = (val >> 10) & 0x1F;
+                    u32 aB = val >> 15;
+
+                    u32 rD = ((rA * aA * eva) + (rB * aB * evb) + 8) >> 4;
+                    u32 gD = ((gA * aA * eva) + (gB * aB * evb) + 8) >> 4;
+                    u32 bD = ((bA * aA * eva) + (bB * aB * evb) + 8) >> 4;
+                    u32 aD = (eva>0 ? aA : 0) | (evb>0 ? aB : 0);
+
+                    if (rD > 0x1F) rD = 0x1F;
+                    if (gD > 0x1F) gD = 0x1F;
+                    if (bD > 0x1F) bD = 0x1F;
+
+                    dst[i] = rD | (gD << 5) | (bD << 10) | (aD << 15);
+                }
+            }
+            else
+            {
+                for (u32 i = 0; i < width; i++)
+                {
+                    u32 val = srcA[i];
+
+                    u32 rA = (val >> 1) & 0x1F;
+                    u32 gA = (val >> 9) & 0x1F;
+                    u32 bA = (val >> 17) & 0x1F;
+                    u32 aA = ((val >> 24) != 0) ? 1 : 0;
+
+                    u32 rD = ((rA * aA * eva) + 8) >> 4;
+                    u32 gD = ((gA * aA * eva) + 8) >> 4;
+                    u32 bD = ((bA * aA * eva) + 8) >> 4;
+                    u32 aD = (eva>0 ? aA : 0);
+
+                    dst[i] = rD | (gD << 5) | (bD << 10) | (aD << 15);
+                }
+            }
+        }
+        break;
+    }
 }
 
 void BananaRenderer::PrepareScanlineJob(Job& job, u32 line, u32*& line3d)
@@ -1532,7 +1794,11 @@ void BananaRenderer::DrawSprites(u32 line)
 {
     // kms.ff_draw: a frame that isn't drawn, but the sprite line of the next frame's line 0 is still prepared:
     // it is drawn from the memory as it is at this frame's end, whichever frame is the next one drawn
-    if (!DrawFrame && line != 0)
+    // (render.cap_native: the sprite lines that the lines a capture reads composite are made in any frame, by the
+    // second renderer, for the capture)
+    const bool native = CapNative && !CapVerify;
+    const bool capA = Thread2D && (native || CapVerify) && SpriteLineCaptured(line);
+    if (!DrawFrame && line != 0 && !capA)
         return;
     if (!Thread2D)
     {
@@ -1556,10 +1822,16 @@ void BananaRenderer::DrawSprites(u32 line)
     Job& job = NewJob();
     job.Kind = 0;
     PrepareSpritesJob(job, line);
-    job.OnlyB = AInPlace;
-    Submit(1);
+    // (render.cap_native: unit A's sprite line for the screen is the 2D thread's in a captured frame too)
+    job.OnlyB = AInPlace && !native;
+    if (DrawFrame || line == 0)
+        Submit(1);
+    else
+        CapLogged = true;   // (a frame that isn't drawn: its registers were prepared, the log holds their changes)
 
-    if (AInPlace)
+    if (capA)
+        CaptureSpritesA(job.SpriteLine, job.SRegs[0]);
+    if (AInPlace && !native)
         static_cast<BananaRenderer2D&>(*Rend2D_A).DrawSpritesFrom(job.SpriteLine, job.SRegs[0]);
 }
 
@@ -1571,6 +1843,13 @@ void BananaRenderer::Execute(Job& job)
 
     bool doA = !job.OnlyB;
 
+    if (!job.Kind)
+    {
+        // (render.cap_native: a frame that wasn't drawn handed over nothing but the log's records of its captured
+        // lines: this job is for them alone)
+        ApplyLog(job.LogEnd);
+        return;
+    }
     if (job.Kind & ScanBit)
     {
         ApplyLog(job.LogEndScan);
@@ -1988,6 +2267,8 @@ void BananaRenderer::SetThreaded2D(bool on)
     KickPending = false;
     Quit = false;
     AInPlace = false;
+    CapLogged = false;
+    A0Stale = A0SpritesStale = true;   // (render.cap_native: the second renderer starts with nothing converted)
     static_cast<BananaRenderer2D&>(*Rend2D_A).UseCopies(CopyHook, this);
     static_cast<BananaRenderer2D&>(*Rend2D_B).UseCopies(CopyHook, this);
     Thread2D = true;
@@ -2009,10 +2290,13 @@ void BananaRenderer::StopWorker()
     static_cast<BananaRenderer2D&>(*Rend2D_A).UseCopies(nullptr, nullptr);
     static_cast<BananaRenderer2D&>(*Rend2D_B).UseCopies(nullptr, nullptr);
     AInPlace = false;
+    CapLogged = false;
     Platform::Log(Platform::LogLevel::Info,
-                  "[2d] 2D thread: %llu jobs, %llu lines with unit A drawn in place (display capture), %.1f MB through the copy "
+                  "[2d] 2D thread: %llu jobs, %llu lines with unit A drawn on the emulator's thread (display capture), "
+                  "%llu of them natively (render.cap_native), %llu native in frames that were not drawn, %.1f MB through the copy "
                   "log, %llu waits for the thread (capture, full ring or log), %llu of unit B's lines from its cache (render.2d_skip)\n",
-                  (unsigned long long)StatJobs, (unsigned long long)StatInPlace, StatLogBytes / 1048576.0,
+                  (unsigned long long)StatJobs, (unsigned long long)StatInPlace, (unsigned long long)StatCapNative,
+                  (unsigned long long)StatCapOnly, StatLogBytes / 1048576.0,
                   (unsigned long long)StatWaits, (unsigned long long)StatSkipped);
     if (Skipping)
         Platform::Log(Platform::LogLevel::Info, "[2d] unit B lines drawn: new/epoch %llu, memory %llu, sprite line %llu, "
@@ -2267,6 +2551,17 @@ void BananaRenderer::VBlank()
 {
     // the frame's last lines: drawn while the emulator runs VBlank
     FlushPending();
+    if (CapLogged)
+    {
+        // (render.cap_native: a frame that wasn't drawn wrote the changes of the captured lines' memory to the
+        // log; without a job they would stay there until the next drawn frame's first line, and a log nothing
+        // applies fills (LogReserve would wait for a job that never comes). One job for them)
+        Job& job = NewJob();
+        job.Kind = 0;
+        job.LogEndScan = job.LogEnd = LogWrite;
+        Submit(1);
+        CapLogged = false;
+    }
     if (Thread2D && LocalHead != Kicked)
         Kick();
 }
@@ -2316,6 +2611,7 @@ void BananaRenderer::Reset()
     // GPU::Reset clears the VRAM flats next, without dirty bits
     static_cast<BananaRenderer2D&>(*Rend2D_A).Resync();
     static_cast<BananaRenderer2D&>(*Rend2D_B).Resync();
+    if (Rend2D_A0) Rend2D_A0->UseGPUMemory();   // (render.cap_native: the second renderer reads GPU's memory: all of it is new)
 }
 
 void BananaRenderer::Resync2D()
@@ -2323,6 +2619,7 @@ void BananaRenderer::Resync2D()
     Drain2D();
     static_cast<BananaRenderer2D&>(*Rend2D_A).Resync();
     static_cast<BananaRenderer2D&>(*Rend2D_B).Resync();
+    A0Stale = A0SpritesStale = true;
 }
 
 void BananaRenderer::PostSavestate()

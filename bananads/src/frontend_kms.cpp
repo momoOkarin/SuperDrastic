@@ -2070,6 +2070,9 @@ int run_kms(Emu& emu, const Config& cfg) {
     const long long ff_draw_us = ff_draw_every_us(ff_draw_mode, dp.period_us, ff_draw_n);
     const bool ff_draw_can = ff_draw_mode != FfDraw::Every && emu.set_draw_frame(true);
     const bool ff_lazy_3d = ff_draw_can && emu.set_lazy_3d(false);
+    // (render.cap_native: a frame a display capture reads has its captured lines made on the emulator's thread
+    // whatever is drawn here, so it is drawn like any other frame, and one that is not drawn waits for nothing)
+    const bool cap_native = emu.cap_native();
     if (ff_draw_can) {
         const std::string ff_draw_rule =
             ff_draw_mode == FfDraw::Half
@@ -2596,19 +2599,23 @@ int run_kms(Emu& emu, const Config& cfg) {
                           : ff_draw_every_us(FfDraw::Refresh, dp.period_us))
                    : ff_draw_every_us(FfDraw::Refresh, dp.period_us);
             const bool skipping = ff != 0 || autoskip;   // frames may be left undrawn because the render threads are busy
+            // (render.cap_native: the capture's lines are made on the emulator's thread in any frame; without it a
+            // frame a display capture reads is always drawn, and waited for)
+            const bool capture = emu.capture_pending() && !cap_native;
             bool draw = !ff_draw_can || ff_draw_frame(ff ? ff_draw_mode : FfDraw::Refresh, skipping, t_start, ff_last_draw,
-                                                     ff_spacing, ff_force, emu.capture_pending());
+                                                     ff_spacing, ff_force, capture);
             if (draw && skipping && ff_idle) {
                 // (kms.ff_render=idle: drawn while the 2D thread has nothing left, else emulated without drawing below;
                 // a frame that has to be drawn whatever waits for the frames before it, as every frame's end used to)
-                if (ff_force || emu.capture_pending())
+                if (ff_force || capture)
                     emu.wait_render();
                 else
                     draw = emu.render_idle();
             }
             if (!draw) {
                 // emulated with its 2D lines and its 3D picture left alone, and nothing published: the panels keep
-                // the last drawn frame until the next one. The sound, the saves, the achievements and the
+                // the last drawn frame until the next one. (render.cap_native: the lines a display capture reads are
+                // made all the same, on the emulator's thread.) The sound, the saves, the achievements and the
                 // companion see the frame as they always do
                 emu.set_draw_frame(false);
                 emu_frames++;

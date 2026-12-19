@@ -72,6 +72,20 @@ public:
     // fast-forward's frames in between; the 2D thread has nothing to do, GPU's dirty sets keep what changed and
     // the next drawn frame's first line brings the engines' copies up to date). Between frames
     void SetDrawFrame(bool on) { DrawFrame = on; }
+    // render.cap_native (default on; with the 2D thread): a display capture reads unit A's line at the line's time,
+    // and that line is drawn on the emulator's thread. Natively: by a second renderer of unit A that reads GPU's
+    // memory as it is then (Rend2D_A0), the native line alone, into CapLine. Nothing is handed over for it, and the
+    // 2D thread goes on drawing unit A's lines for the screen as it does in any frame; a frame that is not drawn
+    // (SetDrawFrame(false)) makes the captured lines alone, and a job at VBlank hands the log over. Before (and with
+    // `off`): the whole hi-res line on the emulator's thread, composited once per quarter and written to the
+    // framebuffer, after the 2D thread was drained and with unit A's copies written directly — at 4x, in games that
+    // capture every frame, half to two thirds of that thread. Between frames
+    void SetCapNative(bool on) { CapNative = on; }
+    // render.cap_verify (tests): the old way, and unit A's native line (the second renderer's) against quarter 0 of
+    // the line the first renderer drew, counted with render.2d_verify's ("cap-native")
+    void SetCapVerify(bool on) { CapVerify = on; }
+    bool CapNativeOn() const { return CapNative && Thread2D; }
+    u64 StatCapNativeLines() const { return StatCapNative; }
     // kms.grid_cpu (GPU2D_Banana.h BananaSetGrid4): changed with the 2D thread drained, between frames
     // (render.2d_out_skip: every slot's rows were written with the old grid: all drawn again)
     void SetGrid4(const unsigned char (*lut)[256]) { Drain2D(); BananaSetGrid4(lut); Recalc16(); OutputTouchedAll(); }
@@ -309,6 +323,17 @@ private:
     u32 CaptureHeight() const;
     static void DirectCopy(void*, void* dst, const void* src, u32 len) { memcpy(dst, src, len); }
     bool AInPlace = false;      // unit A drawn on the emulator's thread, its copies written directly
+    // render.cap_native: the capture's unit A lines natively (above, SetCapNative)
+    bool CapNative = true, CapVerify = false;
+    bool A0Stale = true, A0SpritesStale = true;   // the second renderer's caches to be made anew (its first line, sprite line)
+    bool CapLogged = false;                       // a frame that wasn't drawn wrote records to the log: a job at VBlank applies them
+    std::unique_ptr<BananaRenderer2D> Rend2D_A0;  // the second renderer of unit A (GPU's memory, native lines)
+    alignas(16) u32 CapLine[256];                 // where it draws the line the capture reads
+    u64 StatCapNative = 0, StatCapOnly = 0;        // native capture lines; of them in frames that weren't drawn
+    bool SpriteLineCaptured(u32 line) const;
+    void CaptureLineA(u32 line, const Banana2DRegs* regs, const u32* draw3d, u32* out3d);
+    void CaptureSpritesA(u32 line, const Banana2DRegs& regs);
+    void CaptureFrom(u32 line, const u32* srcA);
     void PrepareScanlineJob(Job& job, u32 line, u32*& line3d);
     void PrepareSpritesJob(Job& job, u32 line);
 

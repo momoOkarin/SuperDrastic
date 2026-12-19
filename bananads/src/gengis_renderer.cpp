@@ -686,7 +686,13 @@ void GengisRenderer3D::WaitAll() {
 
 void GengisRenderer3D::RenderFrame() {
     if (Stats) StFrames++;
-    if (LazyStart) {
+    // (render.cap_native) a frame a display capture reads needs this picture at each of its lines' times: it is started
+    // here, at VCount 215 as without the lazy start, so the render threads have the frame's last 47 scanlines before
+    // the first line asks. Asked at line 0, they could not keep up with the emulator's thread through the frame, and
+    // that thread drew bins itself while it waited (2-3 ms a frame in Zelda: Phantom Hourglass's capture scenes).
+    // CaptureCnt's bit 31: the capture the next frame, whose picture this is, runs
+    const bool capture = GPU.CaptureEnable || (GPU.CaptureCnt & (1u << 31u));
+    if (LazyStart && !capture) {
         // kms.ff_draw (fast-forward): this frame's picture belongs to the next frame's lines. It is drawn when
         // one of them asks for it (StartPending), from the memory as it is then, and dropped when the next frame
         // comes and none did. A dropped picture leaves GPU3D's identical-frame short cut comparing with a frame

@@ -131,10 +131,10 @@ bool Banana2DFast = true;
 bool Banana2DVerify = false;
 
 // render.2d_verify's counters: per check, lines checked and lines that differed; a log line every 2^16 checks
-static std::atomic<u64> VerifyN[6], VerifyBad[6];
+static std::atomic<u64> VerifyN[7], VerifyBad[7];
 void Banana2DVerifyCount(int what, bool same)
 {
-    static const char* const names[6] = { "raw3d-win", "emit-a", "emit-b", "b-cache", "rgb565", "a-cache" };
+    static const char* const names[7] = { "raw3d-win", "emit-a", "emit-b", "b-cache", "rgb565", "a-cache", "cap-native" };
     u64 n = ++VerifyN[what];
     if (!same) VerifyBad[what]++;
     if (!same && VerifyBad[what] <= 4)
@@ -146,7 +146,23 @@ void Banana2DVerifyCount(int what, bool same)
 bool Banana3DShare = true;
 bool Banana3DWait2D = true;
 bool BananaCapNeedA = false;
+bool BananaCapNative = true;
 bool BananaHiresShown = true;
+
+void BananaRenderer2D::TakeOAM()
+{
+    memcpy(OAMCopy, &GPU.OAM[GPU2D.Num ? 0x400 : 0], sizeof(OAMCopy));
+}
+
+void BananaRenderer2D::UseGPUMemory()
+{
+    PointAtGPU();
+    CopyTo = nullptr;
+    CopyCtx = nullptr;
+    CopyMem.reset();
+    CacheEpoch++;
+    Reset();
+}
 
 // 15-bit palette colour to the 18-bit internal format; bit 15 is the low green bit
 // (melonDS: applies to BG/OBJ palette colours, not to direct colour)

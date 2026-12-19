@@ -4,7 +4,9 @@
 // one a refresh (the default), one every two refreshes, one every N of them, or every frame as before. The frames in
 // between are emulated with their memory changes kept: the 2D engine's copies and the 3D layer's picture are brought up
 // to date by the next drawn frame (Emu::set_draw_frame), which draws from memory as it is then. A frame is always drawn
-// when something reads it back: a display capture, a savestate, the in-game menu.
+// when something reads its picture back: a savestate, the in-game menu. A display capture is one too, unless
+// render.cap_native makes the captured lines on the emulator's thread whatever is drawn (the caller says so by
+// `capture` false): then the frame is drawn like any other.
 #pragma once
 #include <cstdlib>
 #include <string>

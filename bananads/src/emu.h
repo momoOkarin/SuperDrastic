@@ -95,8 +95,11 @@ public:
     bool render_idle() const;
     void wait_render();
     // a display capture is running or armed: the game reads the frame's lines back into its VRAM, so every frame
-    // has to be drawn
+    // has to be drawn — unless cap_native(): then the captured lines are made on the emulator's thread whatever the
+    // frontend draws, and a frame the frontend doesn't draw needs neither drawing nor waiting for
     bool capture_pending() const;
+    // render.cap_native, with the 2D thread: display capture's lines need no drawn frame (above)
+    bool cap_native() const;
     // kms.grid_cpu: the LCD grid table for the Banana 2D engine's 4x output (null: off); between frames, emulator's thread
     bool set_grid4(const unsigned char (*lut)[256]);
     // kms.rgb565: draw_into's buffers take RGB565 pixels (rows of 2 bytes) from the next frame on; true when they will
@@ -148,6 +151,9 @@ public:
     const std::string& game() const { return game_; }
     void set_cheats(std::vector<melonDS::ARCode> codes);  // the Action Replay codes melonDS runs each frame (cheats.h)
     uint32_t main_ram_size() const;
+    // the DS's video memory as GPU holds it, for a hash (headless.vram_hash): the VRAM banks with their sizes, the
+    // palette, OAM; returns how many pairs were written (at most `max`)
+    size_t video_memory(const uint8_t** ptrs, size_t* sizes, size_t max) const;
     void cpu_regs(int cpu, uint32_t r[17]) const;  // cpu 0 = ARM9, 1 = ARM7; r[16] = CPSR
     const melonDS::NDS* nds() const { return nds_.get(); }  // (bananads-difftest's --timing reads its state)
     const Config& cfg() const { return cfg_; }

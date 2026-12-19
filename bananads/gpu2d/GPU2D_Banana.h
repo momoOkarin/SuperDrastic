@@ -49,6 +49,7 @@ bool BananaGrid4On();
 extern bool Banana3DShare;
 extern bool BananaHiresShown;  // render.2d_hires_shown: unit A's 2x quarters 1-3 composited only when its display mode shows them (BananaRenderer2D)
 extern bool BananaCapNeedA;  // render.cap_unit_a: unit A drawn on the emulator's thread only while display capture reads its 2D output (BananaRenderer)
+extern bool BananaCapNative;  // render.cap_native: display capture's unit A lines drawn natively on the emulator's thread, by a second renderer of unit A (BananaRenderer)
 extern bool Banana3DWait2D;  // render.3d_wait2d: the 2D thread, not the emulator's, waits for the 3D rows (BananaRenderer)  // render.3d_share: 2D jobs point at Gengis's rows of the 3D frame (BananaRenderer)
 
 // The 2D unit's registers one scanline reads, as GPU2D holds them when the line is drawn (same names as GPU2D's).
@@ -126,6 +127,12 @@ public:
     void DrawScanlineFrom(u32 line, const Banana2DRegs& regs, const u32* line3d, const u32* const* q3d = nullptr,
                           u32* dstOverride = nullptr);
     void ScanlineState(const Banana2DRegs& regs);  // render.2d_skip: DrawScanlineFrom's state, without drawing
+    // render.cap_native: a second renderer of unit A on the emulator's thread, for display capture. It reads GPU's
+    // memory (no copies, so nothing is handed over) and draws the native line only (DrawScanlineFrom with no
+    // quarters, into a buffer of the caller's). Its caches are its own: OAM is taken from GPU's when the registers
+    // say it changed, and all of them are dropped when GPU's memory is made anew (a reset, a savestate)
+    void TakeOAM();        // GPU's OAM of this unit into OAMCopy
+    void UseGPUMemory();   // the drawing reads GPU's memory again (PointAtGPU); every cache dropped (Reset)
     // render.2d_skip_a: one 3D line's split products (PrepareSplit's), kept so the line can be redrawn from the
     // cache when only its 3D rows changed (BananaRenderer::DrawACached): nothing here reads the 3D layer, and the
     // effect constants are the key's registers. ~5.4 KB a line, ~1.0 MB for the 192 lines
