@@ -75,6 +75,8 @@ public:
     // kms.grid_cpu (GPU2D_Banana.h BananaSetGrid4): changed with the 2D thread drained, between frames
     // (render.2d_out_skip: every slot's rows were written with the old grid: all drawn again)
     void SetGrid4(const unsigned char (*lut)[256]) { Drain2D(); BananaSetGrid4(lut); Recalc16(); OutputTouchedAll(); }
+    // kms.color_cpu (GPU2D_Banana.h BananaSetColor): the same pattern as the grid
+    void SetColor(bool on) { Drain2D(); BananaSetColor(on); Recalc16(); OutputTouchedAll(); }
     // render.2d_kick: wake the 2D thread every this many jobs (1-NumJobs; it is also woken at VBlank, at the swap
     // and before any wait for it, so the pictures don't depend on it)
     void SetNice(int n) { Nice = n; }  // sched.2d_nice: the 2D thread's nice value (0: the default)

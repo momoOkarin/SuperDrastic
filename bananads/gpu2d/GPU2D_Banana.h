@@ -46,6 +46,26 @@ void Banana2DVerifyCount(int what, bool same);
 // 2D thread drained
 void BananaSetGrid4(const unsigned char (*lut)[256]);
 bool BananaGrid4On();
+
+// kms.color_cpu: the nds colour transform of lcd1x-nds-color ("nds-color") at render.scale=4 on 1024x768 panels (the
+// shader is 1:1 there, a pure per-pixel function of the input colour) applied as the 2D engine writes its 4x output,
+// instead of a GPU pass a frame. The tables (a Q16 linearise of the 6-bit channels, the 3x3 channel mix in Q14, and
+// an encode that gives the formula's byte for every intermediate value exactly: the dark toe direct, above it a
+// start byte and the segment's rounding boundaries) come from the formula in double precision (BananaColorBuild);
+// whether they give the GPU's own bytes is the frontend's proof: at the shader's first frame it draws a test picture
+// of every colour the DS can hold (the 64^3 triples of 6-bit channels, expanded as the frame's bytes are) through
+// the FILE's shader, reads it back and compares with BananaColorPx over the same picture. BananaSetColor installs
+// the tables into the output writers (between frames, 2D thread drained, like BananaSetGrid4); its self-test of the
+// writers against the scalar form over all 262144 triples decides (false: the caller keeps the GPU pass)
+bool BananaColorBuild();          // the tables from the double-precision formula (idempotent; any thread)
+void BananaColorPx(const u8 in[4], u8 out[3]);   // the proof's scalar form: a frame pixel's bytes in the order the
+                                                  // shader sees them (red, green, blue, alpha) -> the three output bytes
+void BananaSetColor(bool on);     // the writers apply the colour (kms.color_cpu)
+bool BananaColorOn();             // the writers apply the colour
+u64 BananaColorBenchFrame(int rounds);   // (tests): one drawn 4x frame's output stage — unit A's 192 lines as 4
+                                         // zipped rows of 1024, unit B's 192 lines repeated onto their 4 rows —
+                                         // through the writers as they are set (BananaSetColor), rounds times;
+                                         // returns the total nanoseconds
 extern bool Banana3DShare;
 extern bool BananaHiresShown;  // render.2d_hires_shown: unit A's 2x quarters 1-3 composited only when its display mode shows them (BananaRenderer2D)
 extern bool BananaCapNeedA;  // render.cap_unit_a: unit A drawn on the emulator's thread only while display capture reads its 2D output (BananaRenderer)

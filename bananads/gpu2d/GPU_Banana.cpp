@@ -23,6 +23,8 @@
 #include <pthread.h>
 #include <sys/resource.h>
 #endif
+#include <algorithm>
+#include <cmath>
 #include "NDS.h"
 #include "Platform.h"
 #include "GPU_Banana.h"
@@ -207,6 +209,164 @@ static inline u32 GridPx(u32 p, int c)
 {
     return (p & 0xFF000000u) | (u32)Grid8[c][(p >> 16) & 0xFF] << 16 | (u32)Grid8[c][(p >> 8) & 0xFF] << 8 | Grid8[c][p & 0xFF];
 }
+
+// ---- kms.color_cpu: lcd1x-nds-color's nds colour transform, table-driven, where the grid is ----
+// The shader's math per output channel: out = round(255 * pow(clamp(sum_j m_oj * L_j, 0, 1), 1/1.91)), L_j =
+// clamp(pow(byte_j/255, 1.91) * 0.89, 0, 1), byte_j the frame's channel byte (the 6-bit channels here, expanded
+// as the writers expand them). Fixed point, all table-driven: a Q15 linearise (pow alone — the lum 0.89 is
+// folded into the mix's Q13 rows, the shader applies it once, before its matrix; Q15 because the NEON mix
+// multiplies the lanes as SIGNED s16 and Q16's bright half is negative as s16 — Q15 keeps the whole range
+// positive; the darkest nonzero level is ~1 Q15 unit: the dark end is coarser than Q16's by half a bit and the
+// tests/color_test.cpp count says what that costs), the mix accumulated in s32 (Q13 x Q15 = Q28, +2048 and
+// >>12 rounded — Q14's white-corner products overrun s32), and the encode EXACT: a direct byte table for
+// v16 < 256 (the dark toe, where the curve bends too much for chords and the output crosses up to 6 rounding
+// boundaries a segment), and above it a start byte plus the segment's rounding boundaries as fracs (never more
+// than 6 in a 256-wide segment; the compare chain counts them) — so the tables give
+// round(255 * pow(v16/65536, 1/1.91)) for every v16, and the pipeline's whole distance from the ideal formula
+// is the fixed point's own v16 quantisation (within +-1, see tests/color_test.cpp's count). Seeded from double
+// precision; the proof against the GPU's own bytes is the frontend's (shader_color_proof), the writers'
+// self-test against this scalar form is BananaSetColor's
+#define COLOR_BND 6   // (the deepest boundary list the build makes; the build fails the colour if it needs more)
+static bool Color4 = false;
+static std::atomic<bool> ColorBuilt{false};
+static u16 ColorLin[64];         // Q15: the linearised 6-bit value
+static s16 ColorMix[3][3];       // Q13: 0.89 * m_oj (rows = the output channels)
+static u8 ColorDark[3][256];     // the encode's dark toe: the exact byte for v16 < 256
+static u8 ColorSeg[3][256];      // the segment's output byte at its first v16 (256 + 256 * seg)
+static u8 ColorBnd[3][COLOR_BND][256];   // the segment's rounding boundaries as fracs, k - 1 of the frac k that
+                                         // steps the byte (255: none left; the compare is frac > bnd)
+alignas(64) static u8 ColorLinB[2][64];      // the linearise as lo/hi byte planes (the NEON lookups' 64-entry form)
+alignas(64) static u8 ColorDarkB[3][256];    // the tables as byte planes for the NEON lookups (a 256-entry table
+alignas(64) static u8 ColorSegB[3][256];     // is indexed by an 8-bit segment: four 64-entry lookups and an OR,
+alignas(64) static u8 ColorBndB[3][COLOR_BND][256];   // the three quarters above 64 zeroed by an out-of-range index)
+
+bool BananaColorBuild()
+{
+    if (ColorBuilt.load(std::memory_order_acquire))
+        return true;
+    // the shader's numbers: lcd1x-nds-color's (gamma 1.91, lum 0.89, the 3x3 mix with rows summing to 1 and the
+    // one column-negative pair). tests/color_test.cpp checks the whole pipeline against this formula independently
+    static const double mix[3][3] = {
+        { 0.87,  0.255, -0.125 },
+        { 0.10,  0.645,  0.255 },
+        { 0.10,  0.17,   0.73  },
+    };
+    for (int v = 0; v < 64; v++)
+    {
+        // (the lum 0.89 lives in the mix's rows below, not here too: the shader applies it once —
+        // clamp(colour * lum) before its matrix, the same thing since the clamp never bites at 0.89 or under)
+        const double e = ((v << 2) | (v >> 4)) / 255.0;
+        const double L = pow(e, 1.91);
+        ColorLin[v] = (u16)std::min(32767.0, round(L * 32768.0));   // (saturate: Q15 of 1.0 doesn't fit s16)
+    }
+    for (int o = 0; o < 3; o++)
+        for (int j = 0; j < 3; j++)
+            ColorMix[o][j] = (s16)lround(mix[o][j] * 0.89 * 8192.0);
+    // the encode: the dark toe directly, the 256-wide segments above by their start byte and rounding boundaries
+    for (int o = 0; o < 3; o++)
+    {
+        for (int v = 0; v < 256; v++)
+            ColorDark[o][v] = (u8)lround(255.0 * pow(v / 65536.0, 1.0 / 1.91));
+        for (int seg = 0; seg < 256; seg++)
+        {
+            const int v0 = 256 + (seg << 8);
+            ColorSeg[o][seg] = (u8)lround(255.0 * pow(v0 / 65536.0, 1.0 / 1.91));
+            int nb = 0, cur = ColorSeg[o][seg];
+            for (int k = 1; k < 256; k++)
+            {
+                const int w = (int)lround(255.0 * pow((v0 + k) / 65536.0, 1.0 / 1.91));
+                while (w > cur && nb < COLOR_BND) { cur++; ColorBnd[o][nb++][seg] = (u8)(k - 1); }   // (the byte
+                cur = w;                                    // steps at frac k: the compare frac > k - 1)
+            }
+            if (nb > COLOR_BND)   // (a changed formula needing deeper lists: the colour stays off, the GPU pass
+                return false;     // draws — never silently inexact)
+            for (int i = nb; i < COLOR_BND; i++) ColorBnd[o][i][seg] = 255;
+        }
+    }
+    for (int v = 0; v < 64; v++)
+    {
+        ColorLinB[0][v] = (u8)(ColorLin[v] & 0xFF);
+        ColorLinB[1][v] = (u8)(ColorLin[v] >> 8);
+    }
+    for (int o = 0; o < 3; o++)
+    {
+        memcpy(ColorDarkB[o], ColorDark[o], 256);
+        memcpy(ColorSegB[o], ColorSeg[o], 256);
+        for (int b = 0; b < COLOR_BND; b++)
+            memcpy(ColorBndB[o][b], ColorBnd[o][b], 256);
+    }
+    // (the encode's own check: the tables must give the formula's byte for every v16 — the exactness of the whole
+    // pipeline hangs on it; any miss leaves the colour off, the GPU pass draws)
+    for (int o = 0; o < 3; o++)
+        for (int v = 0; v < 65536; v++)
+        {
+            int x;
+            if (v < 256)
+                x = ColorDark[o][v];
+            else
+            {
+                const int seg = (v - 256) >> 8, frac = (v - 256) & 255;
+                x = ColorSeg[o][seg];
+                for (int b = 0; b < COLOR_BND; b++)
+                    x += frac > ColorBnd[o][b][seg];
+            }
+            if (x != (int)lround(255.0 * pow(v / 65536.0, 1.0 / 1.91)))
+                return false;
+        }
+    ColorBuilt.store(true, std::memory_order_release);
+    return true;
+}
+
+// the proof's scalar form, on the 6-bit channels; the writers' self-test is checked against it
+static void BananaColor6(u8 r6, u8 g6, u8 b6, u8 out[3])
+{
+    BananaColorBuild();
+    const u16 L[3] = { ColorLin[r6], ColorLin[g6], ColorLin[b6] };
+    for (int o = 0; o < 3; o++)
+    {
+        const int acc = (int)ColorMix[o][0] * L[0] + (int)ColorMix[o][1] * L[1] + (int)ColorMix[o][2] * L[2];
+        int v = (acc + 2048) >> 12;   // (arithmetic shift, rounded: the mix's one negative coefficient takes it
+        if (v < 0) v = 0; else if (v > 65535) v = 65535;   // under 0; the saturate is the mix's overshoot over 1.0)
+        if (v < 256)
+        {
+            out[o] = ColorDark[o][v];
+            continue;
+        }
+        const int seg = (v - 256) >> 8, frac = (v - 256) & 255;
+        int r = ColorSeg[o][seg];
+        for (int b = 0; b < COLOR_BND; b++)
+            r += frac > ColorBnd[o][b][seg];
+        out[o] = (u8)(r > 255 ? 255 : r);
+    }
+}
+
+void BananaColorPx(const u8 in[4], u8 out[3])
+{
+    if (!BananaColorBuild())   // (the encode refused its own check: black, and the caller's proof keeps the GPU pass)
+    {
+        out[0] = out[1] = out[2] = 0;
+        return;
+    }
+    BananaColor6(in[0] >> 2, in[1] >> 2, in[2] >> 2, out);
+}
+
+// the portable paths: the colour of one pixel from an internal line's pixel (the 6-bit channels: r, g, b in the
+// bytes) or from an expanded frame pixel (the writers' output, what the GPU pass's input is: byte >> 2 is the
+// 6-bit channel again — Expand6's >> 2 undoes it exactly)
+static inline u32 ColorPx6(u32 c)
+{
+    u8 o[3];
+    BananaColor6(c & 0x3F, (c >> 8) & 0x3F, (c >> 16) & 0x3F, o);
+    return 0xFF000000u | (u32)o[0] << 16 | (u32)o[1] << 8 | o[2];
+}
+static inline u32 ColorPx8(u32 c)
+{
+    const u8 in[4] = { (u8)(c >> 16), (u8)(c >> 8), (u8)c, 0xFF };   // (the frame's bytes as the shader sees them)
+    u8 o[3];
+    BananaColorPx(in, o);
+    return 0xFF000000u | (u32)o[0] << 16 | (u32)o[1] << 8 | o[2];
+}
+
 #if defined(__aarch64__) && !defined(BANANA_NO_SIMD)
 
 template<int mode>
@@ -597,6 +757,203 @@ static void WriteRep4G(u32* dst, const u32* src, u16 brightness)
     if (mode == 1 && factor)      WriteRep4GNeon<1>(dst, src, factor);
     else if (mode == 2 && factor) WriteRep4GNeon<2>(dst, src, factor);
     else                          WriteRep4GNeon<0>(dst, src, 0);
+}
+
+// ---- kms.color_cpu at 4x: the same writers, the nds colour pipeline in place of Expand6 ----
+// 16 pixels through the tables, in two 8-pixel halves (every narrowing step halves the lanes: Q30 mix -> Q16 ->
+// bytes): the 6-bit channels masked (junk in the planes' top bits would index past the linearise), linearised
+// (one vqtbl4q a byte plane of ColorLin, the pairs zipped to lanes), mixed in Q14 (vmlal into Q30, +8192 and
+// >>14 rounded; vqshrun's saturate takes the mix's overshoot over 1.0 and its negative coefficient under 0),
+// then the encode: the dark toe (v16 < 256) straight out of its table, above it the segment's start byte plus
+// its rounding boundaries counted (one compare a boundary table). The 256-entry tables are indexed by an 8-bit
+// segment: four 64-entry lookups and an OR each — an out-of-range index gives 0, so the ORs pick the one quarter
+// the index is in; the dark and light results are both formed (one of them on wrapped indexes) and the
+// dark/light select keeps the right one. A 256-entry table is four 64-byte chunks (t0..t3), each looked up with
+// the index minus its quarter's offset (an adjusted index out of its quarter's range gives 0, so the ORs pick
+// the one chunk the index is in). Byte for byte the scalar form above, as ColorSelfTest checks over every
+// colour the DS can hold
+#define COLOR_TBL8(t0, t1, t2, t3, idx) vorr_u8(vorr_u8(vqtbl4_u8(t0, idx), vqtbl4_u8(t1, vsub_u8(idx, s64))), \
+                                                vorr_u8(vqtbl4_u8(t2, vsub_u8(idx, s128)), vqtbl4_u8(t3, vsub_u8(idx, s192))))
+template<int mode>
+static inline void Color16(const u32* src, uint8x8_t f, uint8x16_t& cr, uint8x16_t& cg, uint8x16_t& cb)
+{
+    uint8x16x4_t s = vld4q_u8((const u8*)src);
+    uint8x16_t r = s.val[0], g = s.val[1], b = s.val[2];
+    if (mode)
+    {
+        r = Bright6<mode>(r, f); g = Bright6<mode>(g, f); b = Bright6<mode>(b, f);
+    }
+    const uint8x16_t m6 = vdupq_n_u8(0x3F);
+    r = vandq_u8(r, m6); g = vandq_u8(g, m6); b = vandq_u8(b, m6);
+    const uint8x16x4_t lin_lo = vld1q_u8_x4(ColorLinB[0]), lin_hi = vld1q_u8_x4(ColorLinB[1]);
+    const uint8x16_t ch[3] = { r, g, b };
+    int16x8_t L[2][3];   // [half][channel]: the linearised channels as s16 lanes (half 0: pixels 0-7, 1: 8-15)
+    for (int c = 0; c < 3; c++)
+    {
+        L[0][c] = vreinterpretq_s16_u8(vzip1q_u8(vqtbl4q_u8(lin_lo, ch[c]), vqtbl4q_u8(lin_hi, ch[c])));
+        L[1][c] = vreinterpretq_s16_u8(vzip2q_u8(vqtbl4q_u8(lin_lo, ch[c]), vqtbl4q_u8(lin_hi, ch[c])));
+    }
+    const uint16x8_t ff = vdupq_n_u16(0xFF), m256 = vdupq_n_u16(256);
+    const uint8x8_t s64 = vdup_n_u8(64), s128 = vdup_n_u8(128), s192 = vdup_n_u8(192);
+    const int32x4_t rnd = vdupq_n_s32(2048);
+    uint8x8_t outs[2][3];   // [half][channel]: the coloured bytes
+    for (int o = 0; o < 3; o++)
+    {
+        const int16x4_t m0 = vdup_n_s16(ColorMix[o][0]), m1 = vdup_n_s16(ColorMix[o][1]), m2 = vdup_n_s16(ColorMix[o][2]);
+        const int32x4_t acc[4] = {   // pixels 0-3, 4-7, 8-11, 12-15: the mix, Q14 x Q16 = Q30
+            vmlal_s16(vmlal_s16(vmlal_s16(vdupq_n_s32(0), vget_low_s16(L[0][0]), m0), vget_low_s16(L[0][1]), m1), vget_low_s16(L[0][2]), m2),
+            vmlal_s16(vmlal_s16(vmlal_s16(vdupq_n_s32(0), vget_high_s16(L[0][0]), m0), vget_high_s16(L[0][1]), m1), vget_high_s16(L[0][2]), m2),
+            vmlal_s16(vmlal_s16(vmlal_s16(vdupq_n_s32(0), vget_low_s16(L[1][0]), m0), vget_low_s16(L[1][1]), m1), vget_low_s16(L[1][2]), m2),
+            vmlal_s16(vmlal_s16(vmlal_s16(vdupq_n_s32(0), vget_high_s16(L[1][0]), m0), vget_high_s16(L[1][1]), m1), vget_high_s16(L[1][2]), m2),
+        };
+        for (int h = 0; h < 2; h++)
+        {
+            const uint16x8_t v = vqshrun_high_n_s32(vqshrun_n_s32(vaddq_s32(acc[2 * h], rnd), 12),
+                                                    vaddq_s32(acc[2 * h + 1], rnd), 12);   // Q16, 0..65535
+            // dark: v16 < 256 straight out of the toe's table (the saturating narrow is the index); light: the
+            // segment's start byte and its boundaries (v - 256 wraps under 256: that result the select throws
+            // away)
+            const uint16x8_t vl = vsubq_u16(v, m256);
+            const uint8x8_t v8 = vqmovn_u16(v);                       // (a saturating narrow: the dark index)
+            const uint8x8_t seg = vqmovn_u16(vshrq_n_u16(vl, 8));
+            const uint8x8_t frac = vqmovn_u16(vandq_u16(vl, ff));
+            const uint8x16x4_t d0 = vld1q_u8_x4(ColorDarkB[o]), d1 = vld1q_u8_x4(ColorDarkB[o] + 64), d2 = vld1q_u8_x4(ColorDarkB[o] + 128), d3 = vld1q_u8_x4(ColorDarkB[o] + 192);
+            const uint8x16x4_t g0 = vld1q_u8_x4(ColorSegB[o]), g1 = vld1q_u8_x4(ColorSegB[o] + 64), g2 = vld1q_u8_x4(ColorSegB[o] + 128), g3 = vld1q_u8_x4(ColorSegB[o] + 192);
+            uint8x8_t light = COLOR_TBL8(g0, g1, g2, g3, seg);
+            for (int bd = 0; bd < COLOR_BND; bd++)
+            {
+                const uint8x16x4_t b0 = vld1q_u8_x4(ColorBndB[o][bd]), b1 = vld1q_u8_x4(ColorBndB[o][bd] + 64), b2 = vld1q_u8_x4(ColorBndB[o][bd] + 128), b3 = vld1q_u8_x4(ColorBndB[o][bd] + 192);
+                light = vadd_u8(light, vshr_n_u8(vcgt_u8(frac, COLOR_TBL8(b0, b1, b2, b3, seg)), 7));
+            }
+            const uint8x8_t mask = vqmovn_u16(vcleq_u16(v, m256));    // 0xFF where the dark toe is it
+            outs[h][o] = vbsl_u8(mask, COLOR_TBL8(d0, d1, d2, d3, v8), light);
+        }
+    }
+    cr = vcombine_u8(outs[0][0], outs[1][0]);
+    cg = vcombine_u8(outs[0][1], outs[1][1]);
+    cb = vcombine_u8(outs[0][2], outs[1][2]);
+}
+#undef COLOR_TBL8
+template<int mode>
+static inline uint32x4x4_t Load16C(const u32* src, uint8x8_t f)
+{
+    uint8x16_t r, g, b;
+    Color16<mode>(src, f, r, g, b);
+    return Pixels16(r, g, b);
+}
+// ...to RGB565: the coloured bytes packed as the 32-bit writers' are (PackRow565's shifts, on any byte)
+static inline uint16x8x2_t Pack16C(uint8x16_t r, uint8x16_t g, uint8x16_t b)
+{
+    const uint8x16_t lo = vorrq_u8(vshlq_n_u8(vshrq_n_u8(g, 2), 5), vshrq_n_u8(b, 3));
+    const uint8x16_t hi = vorrq_u8(vandq_u8(r, vdupq_n_u8(0xF8)), vshrq_n_u8(g, 5));
+    uint16x8x2_t o;
+    o.val[0] = vreinterpretq_u16_u8(vzip1q_u8(lo, hi));
+    o.val[1] = vreinterpretq_u16_u8(vzip2q_u8(lo, hi));
+    return o;
+}
+template<int mode>
+static inline uint16x8x2_t Load16CP(const u32* src, uint8x8_t f)
+{
+    uint8x16_t r, g, b;
+    Color16<mode>(src, f, r, g, b);
+    return Pack16C(r, g, b);
+}
+// WriteZipNNeon<mode, 4> with the colour
+template<int mode>
+static void WriteZip4CNeon(u32* dst, const u32* const* src, u32 factor)
+{
+    uint8x8_t f = vdup_n_u8((u8)factor);
+    for (int i = 0; i < 256; i += 16)
+    {
+        uint32x4x4_t p[4];
+        for (int n = 0; n < 4; n++) p[n] = Load16C<mode>(src[n] + i, f);
+        for (int k = 0; k < 4; k++)
+        {
+            uint32x4x4_t z = {{ p[0].val[k], p[1].val[k], p[2].val[k], p[3].val[k] }};
+            vst4q_u32(dst + 4 * i + 16 * k, z);
+        }
+    }
+}
+// WriteRepNNeon<mode, 4> with the colour
+template<int mode>
+static void WriteRep4CNeon(u32* dst, const u32* src, u32 factor)
+{
+    uint8x8_t f = vdup_n_u8((u8)factor);
+    for (int i = 0; i < 256; i += 16)
+    {
+        const uint32x4x4_t p = Load16C<mode>(src + i, f);
+        for (int k = 0; k < 4; k++)
+            for (int r = 0; r < 4; r++)
+            {
+                uint32x4x4_t z = {{ p.val[k], p.val[k], p.val[k], p.val[k] }};
+                vst4q_u32(dst + 1024 * r + 4 * i + 16 * k, z);
+            }
+    }
+}
+// WriteZip4PNeon with the colour
+template<int mode>
+static void WriteZip4CPNeon(u16* dst, const u32* const* src, u32 factor)
+{
+    uint8x8_t f = vdup_n_u8((u8)factor);
+    for (int i = 0; i < 256; i += 16)
+    {
+        uint16x8x2_t p[4];
+        for (int n = 0; n < 4; n++) p[n] = Load16CP<mode>(src[n] + i, f);
+        for (int h = 0; h < 2; h++)
+        {
+            uint16x8x4_t z = {{ p[0].val[h], p[1].val[h], p[2].val[h], p[3].val[h] }};
+            vst4q_u16(dst + 4 * i + 32 * h, z);
+        }
+    }
+}
+// WriteRep4PNeon with the colour
+template<int mode>
+static void WriteRep4CPNeon(u16* dst, const u32* src, u32 factor)
+{
+    uint8x8_t f = vdup_n_u8((u8)factor);
+    for (int i = 0; i < 256; i += 16)
+    {
+        const uint16x8x2_t p = Load16CP<mode>(src + i, f);
+        for (int h = 0; h < 2; h++)
+        {
+            uint16x8x4_t z = {{ p.val[h], p.val[h], p.val[h], p.val[h] }};
+            for (int r = 0; r < 4; r++) vst4q_u16(dst + 1024 * r + 4 * i + 32 * h, z);
+        }
+    }
+}
+static void WriteZip4C(u32* dst, const u32* const* src, u16 brightness)
+{
+    u32 mode = brightness >> 14;
+    u32 factor = brightness & 0x1F;
+    if (factor > 16) factor = 16;
+    if (mode == 1 && factor)      WriteZip4CNeon<1>(dst, src, factor);
+    else if (mode == 2 && factor) WriteZip4CNeon<2>(dst, src, factor);
+    else                          WriteZip4CNeon<0>(dst, src, 0);
+}
+static void WriteRep4C(u32* dst, const u32* src, u16 brightness)
+{
+    u32 mode = brightness >> 14;
+    u32 factor = brightness & 0x1F;
+    if (factor > 16) factor = 16;
+    if (mode == 1 && factor)      WriteRep4CNeon<1>(dst, src, factor);
+    else if (mode == 2 && factor) WriteRep4CNeon<2>(dst, src, factor);
+    else                          WriteRep4CNeon<0>(dst, src, 0);
+}
+static void WriteZip4CP(u16* dst, const u32* const* src, u16 brightness)
+{
+    u32 mode = brightness >> 14, factor = brightness & 0x1F;
+    if (factor > 16) factor = 16;
+    if (mode == 1 && factor)      WriteZip4CPNeon<1>(dst, src, factor);
+    else if (mode == 2 && factor) WriteZip4CPNeon<2>(dst, src, factor);
+    else                          WriteZip4CPNeon<0>(dst, src, 0);
+}
+static void WriteRep4CP(u16* dst, const u32* src, u16 brightness)
+{
+    u32 mode = brightness >> 14, factor = brightness & 0x1F;
+    if (factor > 16) factor = 16;
+    if (mode == 1 && factor)      WriteRep4CPNeon<1>(dst, src, factor);
+    else if (mode == 2 && factor) WriteRep4CPNeon<2>(dst, src, factor);
+    else                          WriteRep4CPNeon<0>(dst, src, 0);
 }
 
 // ---- kms.rgb565 at 4x: the same writers, RGB565 out ----
@@ -1051,6 +1408,16 @@ static void RepLine(u32* dst, const u32* src, int n)
         }
         return;
     }
+    if (n == 4 && Color4)   // kms.color_cpu (src: the reference paths' expanded bytes)
+    {
+        for (int i = 0; i < 256; i++)
+        {
+            const u32 c = ColorPx8(src[i]);
+            for (int r = 0; r < 4; r++)
+                for (int k = 0; k < 4; k++) dst[1024 * r + 4 * i + k] = c;
+        }
+        return;
+    }
     for (int i = 0; i < 256; i++)
         for (int r = 0; r < n; r++)
             for (int c = 0; c < n; c++)
@@ -1066,10 +1433,208 @@ static void ZipNLine(u32* dst, const u32* const* src, int n, bool line = false)
             for (int c = 0; c < 4; c++) dst[4 * i + c] = GridPx(src[c][i], line || c == 3 ? 1 : 0);
         return;
     }
+    if (n == 4 && Color4)   // kms.color_cpu
+    {
+        for (int i = 0; i < 256; i++)
+            for (int c = 0; c < 4; c++) dst[4 * i + c] = ColorPx8(src[c][i]);
+        return;
+    }
     for (int i = 0; i < 256; i++)
         for (int c = 0; c < n; c++)
             dst[n * i + c] = src[c][i];
 }
+
+// kms.color_cpu's check when it is turned on: every colour the DS can hold (the 64^3 triples of 6-bit channels:
+// the proof's whole input space) through the writers against the reference pixel coloured by the scalar form —
+// the fast NEON writers on aarch64 (internal 6-bit lines in), the portable ZipNLine/RepLine anywhere (the
+// expanded, brightness-applied bytes their reference paths feed them: ColorRefPx) — the RGB565 ones against the
+// 32-bit ones packed, and the brightness modes on lines of their own. The reference pixel a pixel at a time
+// (Expand after the scalar brightness, GPU_ColorOp's): on aarch64 this cross-checks Bright6 against
+// ColorBrightnessUp as well, on x86 the writers' own expansion
+static inline u32 ColorRefPx(u32 v, u16 brightness)
+{
+    const u32 mode = brightness >> 14;
+    const u32 factor = std::min<u32>(brightness & 0x1F, 16);
+    if (mode == 1 && factor) return Expand(ColorBrightnessUp(v, factor, 0));
+    if (mode == 2 && factor) return Expand(ColorBrightnessDown(v, factor, 0xF));
+    return Expand(v);
+}
+static bool ColorSelfTest()
+{
+    alignas(16) static u32 src[4][256], se[4][256], a[4 * 1024], ref[4 * 1024];
+#if defined(__aarch64__) && !defined(BANANA_NO_SIMD)
+    alignas(16) static u16 b[4 * 1024], c[4 * 1024];   // (the RGB565 writers' output and the 32-bit one packed)
+#endif
+    const u32* sp[4] = {src[0], src[1], src[2], src[3]};
+    const u32* sep[4] = {se[0], se[1], se[2], se[3]};
+    const bool was = Color4;
+    Color4 = true;   // (the portable paths check it)
+    bool ok = true;
+    // a block of 1024 colours at a time: output pixel p of the zipped row is the colour of trip + p's triple
+    // (pixel p >> 2 of line p & 3), on every line so the rep writers see them too
+    for (int trip = 0; trip < 64 * 64 * 64 && ok; trip += 1024)
+    {
+        for (int p = 0; p < 1024; p++)
+        {
+            const int t = trip + p;
+            const u32 v = (u32)(t & 63) | (u32)((t >> 6) & 63) << 8 | (u32)((t >> 12) & 63) << 16 | 0xFF000000u;
+            for (int n = 0; n < 4; n++) src[n][p >> 2] = v;
+        }
+        for (int n = 0; n < 4; n++) for (int i = 0; i < 256; i++) se[n][i] = ColorRefPx(src[n][i], 0);
+#if defined(__aarch64__) && !defined(BANANA_NO_SIMD)
+        WriteZip4C(a, sp, 0);
+#else
+        ZipNLine(a, sep, 4);   // (the portable writers take the expanded bytes, as their reference paths feed them)
+#endif
+        for (int p = 0; p < 1024; p++) ref[p] = ColorRefPx(src[p & 3][p >> 2], 0);
+        for (int p = 0; p < 1024 && ok; p++)   // (the scalar form of what the uncoloured writers' pixel holds)
+            if (a[p] != ColorPx8(ref[p]))
+            {
+                printf("[colordiag] zip trip=%d p=%d writer=%08x scalar=%08x src=%08x exp=%08x\n", trip, p, a[p],
+                       ColorPx8(ref[p]), src[p & 3][p >> 2], ref[p]);
+                ok = false;
+            }
+#if defined(__aarch64__) && !defined(BANANA_NO_SIMD)
+        WriteZip4CP(b, sp, 0);
+        PackRow565(c, a, 1024);
+        if (memcmp(b, c, 1024 * sizeof(u16))) ok = false;
+#endif
+    }
+    // the rep writers, every colour (256 a call)
+    for (int trip = 0; trip < 64 * 64 * 64 && ok; trip += 256)
+    {
+        for (int p = 0; p < 256; p++)
+        {
+            const int t = trip + p;
+            src[0][p] = (u32)(t & 63) | (u32)((t >> 6) & 63) << 8 | (u32)((t >> 12) & 63) << 16 | 0xFF000000u;
+        }
+        for (int i = 0; i < 256; i++) se[0][i] = ColorRefPx(src[0][i], 0);
+#if defined(__aarch64__) && !defined(BANANA_NO_SIMD)
+        WriteRep4C(a, src[0], 0);
+        WriteRep4CP(b, src[0], 0);
+#else
+        RepLine(a, se[0], 4);
+#endif
+        for (int p = 0; p < 1024; p++) ref[p] = ColorRefPx(src[0][p >> 2], 0);
+        for (int p = 0; p < 1024 && ok; p++)   // (one row's pixels are the distinct ones; the rows must be equal)
+            if (a[p] != ColorPx8(ref[p])) ok = false;
+        if (ok && (memcmp(a + 1024, a, 1024 * sizeof(u32)) || memcmp(a + 2048, a, 1024 * sizeof(u32)) ||
+                   memcmp(a + 3072, a, 1024 * sizeof(u32))))
+            ok = false;
+#if defined(__aarch64__) && !defined(BANANA_NO_SIMD)
+        PackRow565(c, a, 4 * 1024);
+        if (memcmp(b, c, 4 * 1024 * sizeof(u16))) ok = false;
+#endif
+    }
+    // the brightness modes, lines that reach every level in every lane
+    u32 seed = 12345;
+    const u16 bright[3] = {0x4008, 0x8005, 0x4010};
+    for (int round = 0; round < 8 && ok; round++)
+    {
+        for (int n = 0; n < 4; n++)
+            for (int i = 0; i < 256; i++)
+            {
+                seed = seed * 1103515245u + 12345u;
+                const u32 v = (u32)(i + 64 * round + 16 * n) & 63;
+                src[n][i] = v | ((v * 5 + 7) & 63) << 8 | ((v * 11 + 3) & 63) << 16 | (seed >> 8 & 0xFF) << 24;
+            }
+        for (u16 br : bright)
+        {
+            for (int n = 0; n < 4; n++) for (int i = 0; i < 256; i++) se[n][i] = ColorRefPx(src[n][i], br);
+#if defined(__aarch64__) && !defined(BANANA_NO_SIMD)
+            WriteZip4C(a, sp, br);
+            WriteZip4CP(b, sp, br);
+#else
+            ZipNLine(a, sep, 4);
+#endif
+            for (int p = 0; p < 1024; p++) ref[p] = ColorRefPx(src[p & 3][p >> 2], br);
+            for (int p = 0; p < 1024 && ok; p++)
+                if (a[p] != ColorPx8(ref[p])) ok = false;
+#if defined(__aarch64__) && !defined(BANANA_NO_SIMD)
+            PackRow565(c, a, 1024);
+            if (memcmp(b, c, 1024 * sizeof(u16))) ok = false;
+            WriteRep4C(a, src[round & 3], br);
+            WriteRep4CP(b, src[round & 3], br);
+#else
+            for (int i = 0; i < 256; i++) se[0][i] = ColorRefPx(src[round & 3][i], br);
+            RepLine(a, se[0], 4);
+#endif
+            for (int p = 0; p < 1024; p++) ref[p] = ColorRefPx(src[round & 3][p >> 2], br);
+            for (int p = 0; p < 1024 && ok; p++)
+                if (a[p] != ColorPx8(ref[p])) ok = false;
+            if (ok && (memcmp(a + 1024, a, 1024 * sizeof(u32)) || memcmp(a + 2048, a, 1024 * sizeof(u32)) ||
+                       memcmp(a + 3072, a, 1024 * sizeof(u32))))
+                ok = false;
+#if defined(__aarch64__) && !defined(BANANA_NO_SIMD)
+            PackRow565(c, a, 4 * 1024);
+            if (memcmp(b, c, 4 * 1024 * sizeof(u16))) ok = false;
+#endif
+        }
+    }
+    Color4 = was;
+    return ok;
+}
+void BananaSetColor(bool on)
+{
+    Color4 = false;
+    if (!on) return;
+    if (!BananaColorBuild()) return;
+    if (!ColorSelfTest())
+    {
+        Platform::Log(Platform::LogLevel::Warn, "[2d] kms.color_cpu: the writers DISAGREE with the scalar pipeline: 32-bit output, the GPU pass stays\n");
+        return;
+    }
+    Color4 = true;
+}
+bool BananaColorOn() { return Color4; }
+
+// (tests, color_test.cpp): one drawn 4x frame's output stage — unit A's 192 DS lines as 4 zipped rows of 1024
+// (its 16 quarters composited) and unit B's 192 lines repeated onto their 4 rows — through the writers as they
+// are set, rounds times; the synthetic lines walk every 6-bit level (the stores are the same whatever the
+// bytes). On x86 this is the portable path (the expanded-copy-and-colour one, the scalar pipeline a pixel at a
+// time); on aarch64 the NEON writers the device runs
+u64 BananaColorBenchFrame(int rounds)
+{
+#if defined(__aarch64__) && !defined(BANANA_NO_SIMD)
+    alignas(16) static u32 src[4][256], a[4 * 1024];
+    const u32* sp[4] = {src[0], src[1], src[2], src[3]};
+    for (int n = 0; n < 4; n++)
+        for (int i = 0; i < 256; i++)
+        {
+            const u32 v = (u32)(i + 16 * n) & 63;
+            src[n][i] = v | ((v * 5 + 7) & 63) << 8 | ((v * 11 + 3) & 63) << 16 | 0xFF000000u;
+        }
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int r = 0; r < rounds; r++)
+        for (int line = 0; line < 192; line++)
+        {
+            for (int row = 0; row < 4; row++) WriteZip4C(a + 1024 * row, sp, 0);   // (unit A: the line's 4 rows)
+            WriteRep4C(a, src[0], 0);                                              // (unit B: its cached line)
+        }
+    const auto t1 = std::chrono::steady_clock::now();
+    return (u64)std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
+#else
+    alignas(16) static u32 src[4][256], se[4][256], a[4 * 1024];
+    const u32* sep[4] = {se[0], se[1], se[2], se[3]};
+    for (int n = 0; n < 4; n++)
+        for (int i = 0; i < 256; i++)
+        {
+            const u32 v = (u32)(i + 16 * n) & 63;
+            src[n][i] = v | ((v * 5 + 7) & 63) << 8 | ((v * 11 + 3) & 63) << 16 | 0xFF000000u;
+            se[n][i] = Expand(src[n][i]);
+        }
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int r = 0; r < rounds; r++)
+        for (int line = 0; line < 192; line++)
+        {
+            for (int row = 0; row < 4; row++) ZipNLine(a + 1024 * row, sep, 4);
+            RepLine(a, se[0], 4);
+        }
+    const auto t1 = std::chrono::steady_clock::now();
+    return (u64)std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
+#endif
+}
+
 
 // unit A's line at 3x or 4x: its Sc * Sc composited quarters (HiLines NQ), else each pixel repeated
 void BananaRenderer::EmitAN(u32* dst, u32 dispcnt, u16 brightness, const u16* display)
@@ -1083,6 +1648,7 @@ void BananaRenderer::EmitAN(u32* dst, u32 dispcnt, u16 brightness, const u16* di
         {
             if (Sc == 3) WriteRepN<3>(dst, Output2D[0], brightness);
             else if (Grid4) WriteRep4G(dst, Output2D[0], brightness);
+            else if (Color4) WriteRep4C(dst, Output2D[0], brightness);
             else         WriteRepN<4>(dst, Output2D[0], brightness);
             return;
         }
@@ -1093,6 +1659,7 @@ void BananaRenderer::EmitAN(u32* dst, u32 dispcnt, u16 brightness, const u16* di
         {
             if (Sc == 3) WriteZipN<3>(dst + w * r, src + 3 * r, brightness);
             else if (Grid4) WriteZip4G(dst + w * r, src + 4 * r, brightness, r == 3);
+            else if (Color4) WriteZip4C(dst + w * r, src + 4 * r, brightness);
             else         WriteZipN<4>(dst + w * r, src + 4 * r, brightness);
         }
         return;
@@ -1136,7 +1703,17 @@ void BananaRenderer::EmitA(u32* dst, u32 dispcnt, u16 brightness, const u16* dis
         for (int r = 0; r < 4; r++) WriteZip4GP(d + 1024 * r, src + 4 * r, brightness, r == 3);
         return;
     }
-    if (Banana2DFast && ((dispcnt >> 16) & 0x3) == 1 && !Grid4)
+    if (Banana2DFast && ((dispcnt >> 16) & 0x3) == 1 && Color4 && Sc == 4)   // (kms.color_cpu, packed)
+    {
+        auto& a = static_cast<BananaRenderer2D&>(*Rend2D_A);
+        if (a.HiLines == 1) { WriteRep4CP(d, Output2D[0], brightness); return; }
+        const u32* src[16];
+        src[0] = Output2D[0];
+        for (int k = 1; k < 16; k++) src[k] = a.HiOut[k - 1];
+        for (int r = 0; r < 4; r++) WriteZip4CP(d + 1024 * r, src + 4 * r, brightness);
+        return;
+    }
+    if (Banana2DFast && ((dispcnt >> 16) & 0x3) == 1 && !Grid4 && !Color4)
     {
         auto& a = static_cast<BananaRenderer2D&>(*Rend2D_A);
         if (Sc == 2)   // (2x: the four quarters as two zipped rows, or doubled)
@@ -1179,7 +1756,12 @@ void BananaRenderer::EmitB(u32* dst, u32 dispcnt, u16 brightness, const u32* src
         WriteRep4GP(d, src ? src : Output2D[1], brightness);
         return;
     }
-    if (Banana2DFast && ((dispcnt >> 16) & 0x1) && !Grid4)
+    if (Banana2DFast && ((dispcnt >> 16) & 0x1) && Color4 && Sc == 4)
+    {
+        WriteRep4CP(d, src ? src : Output2D[1], brightness);
+        return;
+    }
+    if (Banana2DFast && ((dispcnt >> 16) & 0x1) && !Grid4 && !Color4)
     {
         if (Sc == 3) WriteRep3P(d, src ? src : Output2D[1], brightness);
         else if (Sc == 2) WriteDouble2P(d, src ? src : Output2D[1], brightness);
@@ -1245,6 +1827,7 @@ void BananaRenderer::EmitB32(u32* dst, u32 dispcnt, u16 brightness, const u32* s
     {
         if (Sc == 3) WriteRepN<3>(dst, src ? src : Output2D[1], brightness);
         else if (Sc == 4 && Grid4) WriteRep4G(dst, src ? src : Output2D[1], brightness);
+        else if (Sc == 4 && Color4) WriteRep4C(dst, src ? src : Output2D[1], brightness);
         else if (Sc == 4) WriteRepN<4>(dst, src ? src : Output2D[1], brightness);
         else WriteDouble(dst, src ? src : Output2D[1], brightness);
         return;
@@ -1258,6 +1841,19 @@ void BananaRenderer::EmitB32(u32* dst, u32 dispcnt, u16 brightness, const u32* s
 
 void BananaRenderer::Fill(u32* dst, u32 val, bool p16)
 {
+    if (Quarter && NQ == 16 && Color4 && !Grid4)   // kms.color_cpu: the fill's colour, as the writers would make it
+    {
+        if (p16)
+        {
+            const u16 v = Pack565(ColorPx8(val));
+            u16* d = (u16*)dst;
+            for (int i = 0; i < 256 * NQ; i++) d[i] = v;
+            return;
+        }
+        const u32 v = ColorPx8(val);
+        for (int i = 0; i < 256 * NQ; i++) dst[i] = v;
+        return;
+    }
     if (p16 && Quarter && NQ == 16 && Grid4)   // kms.rgb565 with kms.grid_cpu: the 32-bit grid line, packed
     {
         alignas(16) u32 t[4 * 1024];

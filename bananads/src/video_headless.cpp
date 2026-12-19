@@ -66,6 +66,10 @@ static std::vector<Press> parse_input(const std::string& spec) {
 int run_headless(Emu& emu, const Config& cfg) {
     long frames = cfg.num("headless.frames", 600);
     const std::vector<Press> input = parse_input(cfg.str("headless.input", ""));
+    // kms.color_cpu: the KMS frontend's setting (the nds colour by the 2D engine instead of the shader's pass);
+    // here there is no KMS and no GL, so nothing can change: said once, so an A/B run with it on is plainly the same
+    if (cfg.str("kms.color_cpu", "off") != "off")
+        Log(LogLevel::Info, "[headless] kms.color_cpu: not here (no KMS, no GL): nothing changes\n");
     std::string dir = cfg.str("headless.dump_dir", "");
     long every = cfg.num("headless.dump_every", 60);
     std::vector<int16_t> snd(4096 * 2);

@@ -238,7 +238,8 @@ add_executable(bananads
     src/platform.cpp
     src/mic.cpp
     src/wifi.cpp
-    src/video_headless.cpp)
+    src/video_headless.cpp
+    tests/jit_tsreg_stub.cpp)   # (x64 hosts: the jit.tsreg dispatch has no definition there; see the file)
 target_include_directories(bananads PRIVATE src)
 target_link_libraries(bananads PRIVATE core bananads-net pthread ${CMAKE_DL_LIBS})
 if(BANANADS_2D)
@@ -294,7 +295,7 @@ endif()
 
 # Host tests: no ROM needed (tests/tests.cpp).
 enable_testing()
-add_executable(bananads-tests tests/tests.cpp src/config.cpp src/emu.cpp src/prof.cpp src/platform.cpp src/mic.cpp src/wifi.cpp)
+add_executable(bananads-tests tests/tests.cpp tests/jit_tsreg_stub.cpp src/config.cpp src/emu.cpp src/prof.cpp src/platform.cpp src/mic.cpp src/wifi.cpp)
 target_include_directories(bananads-tests PRIVATE src)
 target_link_libraries(bananads-tests PRIVATE core bananads-net pthread ${CMAKE_DL_LIBS})
 add_test(NAME host COMMAND bananads-tests)
@@ -309,6 +310,16 @@ add_test(NAME cpugov COMMAND bananads-cpugov-test ${CMAKE_CURRENT_BINARY_DIR}/cp
 add_executable(bananads-stretch-test tests/stretch_test.cpp src/stretch.cpp)
 target_include_directories(bananads-stretch-test PRIVATE src)
 add_test(NAME stretch COMMAND bananads-stretch-test)
+
+# kms.color_cpu's scalar pipeline against the shader's formula in double precision (tests/color_test.cpp): every
+# colour the DS can hold, the count of +-1 differences printed (0 or a handful is the fixed-point tables' own
+# error; on the device the proof against the GPU's own bytes decides)
+if(BANANADS_2D)
+    add_executable(bananads-color-test tests/color_test.cpp tests/jit_tsreg_stub.cpp src/config.cpp src/emu.cpp src/prof.cpp src/platform.cpp src/mic.cpp src/wifi.cpp)
+    target_include_directories(bananads-color-test PRIVATE src)
+    target_link_libraries(bananads-color-test PRIVATE banana2d bananads-net pthread ${CMAKE_DL_LIBS})
+    add_test(NAME color COMMAND bananads-color-test)
+endif()
 
 # kms.pace_phase's arithmetic (src/pacephase.h): where the emulator's frames start in the refresh.
 add_executable(bananads-pacephase-test tests/pacephase_test.cpp)
@@ -346,7 +357,7 @@ target_include_directories(bananads-jit-encodings PRIVATE jit)
 add_test(NAME jit-encodings COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/jit_encodings.sh $<TARGET_FILE:bananads-jit-encodings>)
 
 # The differential harness for CPU back-ends (tools/difftest.cpp, docs/JIT.md).
-add_executable(bananads-difftest tools/difftest.cpp src/config.cpp src/emu.cpp src/prof.cpp src/platform.cpp src/mic.cpp src/wifi.cpp)
+add_executable(bananads-difftest tools/difftest.cpp tests/jit_tsreg_stub.cpp src/config.cpp src/emu.cpp src/prof.cpp src/platform.cpp src/mic.cpp src/wifi.cpp)
 target_include_directories(bananads-difftest PRIVATE src)
 target_link_libraries(bananads-difftest PRIVATE core bananads-net pthread ${CMAKE_DL_LIBS})
 if(BANANADS_2D)

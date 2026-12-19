@@ -1517,6 +1517,16 @@ bool Emu::set_grid4(const unsigned char (*lut)[256]) {
     return false;
 #endif
 }
+bool Emu::set_color_cpu(bool on) {
+#ifdef BANANADS_2D
+    if (!banana_ || scale() != 4) return false;
+    banana_->SetColor(on);
+    return true;
+#else
+    (void)on;
+    return false;
+#endif
+}
 bool Emu::set_rgb565(bool on) {
 #ifdef BANANADS_2D
     if (!banana_) return false;

@@ -140,6 +140,7 @@ int shader_init(int fd, const char* name);
 int shader_draw(uint32_t sh, int sw, int shh, int sp, uint64_t sgen, uint32_t dh, int dw, int dhh, int dp, uint64_t dgen, int finish);
 int shader_viewport(int* v, int pw, int ph);
 int shader_grid4_lut(unsigned char lut[2][256]);
+int shader_color_proof(const uint8_t* in, uint8_t* a, uint8_t* b, int w, int h);   // (kms.color_cpu's proof)
 extern int shader_fast;
 int shader_fast_on(void);
 extern int clear_first;
@@ -985,6 +986,20 @@ struct Display {
     std::atomic<int> grid_req{-1};
     unsigned char grid_lut[2][256] = {};
     bool gridded[NB] = {};
+    // kms.color_cpu (off|on|near): the nds colour transform of kms.shader=lcd1x-nds-color ("nds-color") applied by
+    // the 2D engine as it writes the frame (Emu::set_color_cpu), no GPU pass, at render.scale 4 on 1024x768 panels
+    // (the shader is 1:1 there, a pure per-pixel function of the input colour). At the program's first frame the
+    // FILE's shader draws a test picture of every colour the DS can hold (pixel i < 64^3 of the frame is the triple
+    // (i & 63, (i >> 6) & 63, (i >> 12) & 63) in 6-bit channels expanded as the frame's bytes are, the rest black),
+    // twice, and the readback is compared with the CPU's own pipeline over the same picture: on uses it only when
+    // all 262144 colours come out byte-identical, near also when every differing byte is within one level (counted
+    // and logged; Mali's pow is not correctly rounded, and the CPU's fixed point sits within one level of the ideal
+    // formula — tests/color_test.cpp prints the count). Anything else, or the readback failing: the GPU pass stays.
+    // color_req: the emulator's thread's next frame turns the CPU path on (1, or 2 for near) or off (0);
+    // colored[s]: slot s's frame has it (shown as it is)
+    int color_cpu = 0;   // the setting: 0 off, 1 on, 2 near
+    std::atomic<int> color_req{-1};
+    bool colored[NB] = {};
     int ready = -1;                                // a frame already drawn through the shader: its slot, or -1
     const Buf* ready_out[2] = {nullptr, nullptr};  // ...and the shader's output for each panel
     void shader_settings() {  // a change asked for in the in-game menu, and the program made at its first frame
@@ -996,6 +1011,7 @@ struct Display {
         }
         if (asked) {
             if (grid_cpu) grid_req = 0;   // (kms.grid_cpu: back to drawing frames without the grid)
+            color_req = 0;                // (kms.color_cpu: the same; re-armed by the proof below if it runs again)
             if (want == "none") {
                 if (shader_on) gpu_floor(false);
                 shader_on = false;
@@ -1018,6 +1034,49 @@ struct Display {
                 shader_name == "ds-grid-2x" && shader_grid4_lut(grid_lut)) {
                 grid_req = 1;
                 Log(LogLevel::Info, "[kms] grid: drawn by the 2D engine as it writes the 4x frame (kms.grid_cpu), no GPU pass\n");
+            }
+            // kms.color_cpu: the proof, through the file's program (a twin may draw the frames, never the proof:
+            // it asks for the shader itself). The test picture holds every colour the DS can hold (pixel i < 64^3
+            // is the triple (i & 63, (i >> 6) & 63, (i >> 12) & 63) in 6-bit channels expanded as the frame's bytes
+            // are: every value a frame can hold — blending, brightness and the 3D layer included — the rest black;
+            // RGBA upload order, red first, as the shader sees the frame's red byte). ~a frame of GPU time, once a
+            // shader_init
+            if (shader_on && color_cpu && direct && fw == 1024 && fh == 768 && W == 1024 && H == 768 &&
+                (shader_name == "lcd1x-nds-color" || shader_name == "nds-color")) {
+                static std::vector<uint8_t> pin, pa, pb;
+                pin.resize((size_t)W * H * 4);
+                pa.resize(pin.size());
+                pb.resize(pin.size());
+                for (int i = 0; i < W * H; i++) {
+                    const int t = i < 64 * 64 * 64 ? i : 0;
+                    const int c[3] = { t & 63, (t >> 6) & 63, (t >> 12) & 63 };
+                    for (int k = 0; k < 3; k++) pin[i * 4 + k] = (uint8_t)((c[k] << 2) | (c[k] >> 4));
+                    pin[i * 4 + 3] = 255;
+                }
+                if (shader_color_proof(pin.data(), pa.data(), pb.data(), W, H) == 0) {
+                    melonDS::BananaColorBuild();   // (the tables, before anything compares with them)
+                    long ndiff = 0, worst = 0;
+                    for (size_t i = 0; i < pa.size() / 4; i++) {
+                        uint8_t o[3];
+                        melonDS::BananaColorPx(&pa[i * 4], o);
+                        for (int k = 0; k < 3; k++) {
+                            long d = (long)pa[i * 4 + k] - o[k];
+                            if (d < 0) d = -d;
+                            if (d) { ndiff++; if (d > worst) worst = d; }
+                        }
+                    }
+                    if (!ndiff || (color_cpu == 2 && worst <= 1)) {
+                        color_req = color_cpu;   // (1 or 2: the emulator's thread installs the tables)
+                        Log(LogLevel::Info, "[kms] color_cpu: nds-color on the 2D thread: 262144 colours checked, %ld byte%s differ (worst ±%ld)%s\n",
+                            ndiff, ndiff == 1 ? "" : "s", worst, ndiff ? ", within a level (near)" : "");
+                    } else {
+                        color_req = 0;
+                        Log(LogLevel::Info, "[kms] color_cpu: %ld of 262144 colours differ (worst ±%ld): the GPU pass stays\n", ndiff, worst);
+                    }
+                } else {
+                    color_req = 0;
+                    Log(LogLevel::Info, "[kms] color_cpu: the proof's readback failed: the GPU pass stays\n");
+                }
             }
         }
         shader_live.store(shader_on, std::memory_order_relaxed);   // (kms.rgb565: 32-bit frames while a shader draws)
@@ -1212,13 +1271,13 @@ struct Display {
         {
             Lock l(mu);
             // without a shader a frame is only taken when it can be committed at once; with one, it is drawn ahead
-            if (queue.empty() || (pending && !(shader_on && !gridded[queue.front()] && !is16[queue.front()]))) return;
+            if (queue.empty() || (pending && !(shader_on && !gridded[queue.front()] && !is16[queue.front()] && !colored[queue.front()]))) return;
             // kms.lowlat: a frame goes no sooner than the vblank before the one it aims at has passed: shown a refresh
             // early (it was ready early), the next frame, on time for its own vblank, left that one empty (a repeat
             // after every early frame: the most of v4's 180-280 a minute on the RG DS). The presenter wakes then.
             // With a shader only the commit waits: the frame is drawn through it ahead (10-14 ms a frame on the RG DS
             // Plus: started at the window, it missed the deadline 17 times a minute)
-            if (!(shader_on && !gridded[queue.front()] && !is16[queue.front()]) && ll_early(queue.front())) return;
+            if (!(shader_on && !gridded[queue.front()] && !is16[queue.front()] && !colored[queue.front()]) && ll_early(queue.front())) return;
             // the oldest frame, taken off the queue so the emulator can't recycle it while the shader draws it (outside
             // the lock: the emulator's thread never waits for the GPU)
             s = queue.front();
@@ -1229,16 +1288,16 @@ struct Display {
         }
         if (has_fence[s] && wait2d) wait2d(fence[s]);  // render.2d_lazy: its last lines drawn
         if (!lowlat) { Lock l(mu); if (Trace* x = tr(s)) x->ready = now_us(); }
-        // (kms.grid_cpu: a frame with the grid in goes as it is; kms.rgb565: an RGB565 frame drawn before the shader
-        // came on too)
-        const bool pass = shader_on && !gridded[s] && !is16[s];
+        // (kms.grid_cpu: a frame with the grid in goes as it is; kms.color_cpu: the same, with the colour in;
+        // kms.rgb565: an RGB565 frame drawn before the shader came on too)
+        const bool pass = shader_on && !gridded[s] && !is16[s] && !colored[s];
         if (!pass) {
             ll_ready(s);
             pl_pass.store(0, std::memory_order_relaxed);   // (kms.pace_phase: no pass to keep clear of)
         }
         if (shot.exchange(false)) take_shot(*slot(0, s), *slot(1, s));
         const Buf* out[2] = {slot(0, s), slot(1, s)};
-        if (gridded[s] && !gpu_dir.empty()) gpu_floor(false);   // (no GPU pass: its clock floor put back)
+        if ((gridded[s] || colored[s]) && !gpu_dir.empty()) gpu_floor(false);   // (no GPU pass: its clock floor put back)
         // the companion overlay: its picture on the bottom screen's panel while open, else its icon over the frame
         const bool cs = comp_showing();
         if (pass) {
@@ -2067,6 +2126,13 @@ int run_kms(Emu& emu, const Config& cfg) {
         dp.gpu_floor_mhz = cfg.num("kms.gpu_floor_mhz", -1);
         clear_first = cfg.flag("kms.shader_clear", true) ? 1 : 0;
         dp.grid_cpu = cfg.flag("kms.grid_cpu", true);
+        // kms.color_cpu (off): nds-colour by the 2D engine instead of the shader's pass (kms.shader=lcd1x-nds-color,
+        // render.scale 4 on 1024x768 panels); the proof at the shader's first frame decides (on: byte-identical
+        // only; near: within a level a byte, counted and logged)
+        {
+            const std::string cc = cfg.str("kms.color_cpu", "off");
+            dp.color_cpu = cc == "on" ? 1 : cc == "near" ? 2 : 0;
+        }
         dp.shader_live = !dp.shader_name.empty();
     }
     // kms.commit_thread (Display::committer): blocking commits on a real-time thread of their own. auto (the default):
@@ -2349,6 +2415,7 @@ int run_kms(Emu& emu, const Config& cfg) {
         bool ra_said_unfit = false;
         long long ra_t = now_us();
         bool grid_now = false;   // kms.grid_cpu: the 2D engine draws the grid into the frames
+        bool color_now = false;  // kms.color_cpu: the 2D engine draws the colour into the frames
         bool asked16 = false, on16 = false;   // kms.rgb565: asked of the 2D engine, and in effect
         while (run.load(std::memory_order_relaxed) && !g_quit && !emu.stopped()) {
             if (pause_req.load(std::memory_order_acquire)) {  // the menu: at a frame's end, until it closes
@@ -2431,9 +2498,16 @@ int run_kms(Emu& emu, const Config& cfg) {
                 Log(LogLevel::Info, "[kms] grid in the 2D engine: %s\n", grid_now ? "on (its NEON writers checked against the tables)" :
                     g ? "NOT on (check failed): the GPU pass draws it" : "off");
             }
+            if (const int g = dp.color_req.exchange(-1); g >= 0) {
+                color_now = emu.set_color_cpu(g != 0) && g && melonDS::BananaColorOn();
+                ff_force = true;  // (kms.ff_draw: the frame with the colour is drawn)
+                Log(LogLevel::Info, "[kms] color in the 2D engine: %s\n", color_now ? "on (its writers checked against the scalar pipeline over every colour)" :
+                    g ? "NOT on (the check failed): the GPU pass draws it" : "off");
+            }
             // kms.rgb565: the slot's 16-bit twins while no shader draws (the format switched between frames, as the grid)
-            // (with kms.grid_cpu's grid in the 2D engine the frames go as they are, no GPU pass: 16-bit too)
-            const bool want16 = dp.rgb565 && (!dp.shader_live.load(std::memory_order_relaxed) || (grid_now && dp.rgb565_grid));
+            // (with kms.grid_cpu's grid or kms.color_cpu's colour in the 2D engine the frames go as they are, no GPU
+            // pass: 16-bit too — the colour's r/b lowest-bit truncation is the change kms.rgb565 already makes)
+            const bool want16 = dp.rgb565 && (!dp.shader_live.load(std::memory_order_relaxed) || (grid_now && dp.rgb565_grid) || color_now);
             if (want16 != asked16) {
                 asked16 = want16;
                 if (want16 && !dp.make16()) {
@@ -2486,6 +2560,7 @@ int run_kms(Emu& emu, const Config& cfg) {
             ff_force = false;
             const int s = dp.take();
             dp.gridded[s] = grid_now;
+            dp.colored[s] = color_now;
             dp.is16[s] = on16;
             bool ahead = ra_n && !ff && t_start >= ra_off_until && emu_frames > 60 && emu.runahead_ok();
             if (ahead && ra_plain * (1 + ra_n) + ra_snap > dp.period_us * 0.00085) {

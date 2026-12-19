@@ -590,6 +590,45 @@ out:
     return ok;
 }
 
+/* kms.color_cpu's proof, GPU side: `in` (w*h RGBA bytes, the test picture of every colour the DS can hold) drawn
+ * through the file's shader (not a twin) into a texture of the same size and read back into `a`, then drawn and
+ * read again into `b`. 0 when the two passes agree byte for byte (the caller compares `a` with its own pipeline
+ * of the same picture); -1 on any GL failure or a nondeterministic pass, so the caller keeps the GPU pass.
+ * ~a frame of GPU time, at the first frame (where the program is made, on the presenter's thread) */
+int shader_color_proof(const uint8_t *in, uint8_t *a, uint8_t *b, int w, int h)
+{
+    if (!slow.prog) return -1;
+    GLuint t[2] = {0}, fb = 0;
+    int ok = -1;
+    glGenTextures(2, t); glGenFramebuffers(1, &fb);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, t[0]);
+    glPixelStorei(0x0CF5 /* GL_UNPACK_ALIGNMENT */, 4);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, in);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glBindTexture(GL_TEXTURE_2D, t[1]);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, fb);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t[1], 0);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) goto out;
+    glPixelStorei(0x0D05 /* GL_PACK_ALIGNMENT */, 4);
+    bind_src(t[0], &slow);
+    quad(&slow, w, h, w, h);
+    glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, a);
+    quad(&slow, w, h, w, h);
+    glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, b);
+    if (glGetError()) { SLOG("[shader] color proof: GL error in its test\n"); goto out; }
+    ok = memcmp(a, b, (size_t)w * h * 4) ? -1 : 0;
+    if (ok) SLOG("[shader] color proof: the two passes disagree (the GPU's colour is not deterministic)\n");
+out:
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    if (fb) glDeleteFramebuffers(1, &fb);
+    if (t[0]) glDeleteTextures(2, t);
+    use(&slow);
+    return ok;
+}
+
 /* draw src (a DraStic screen buffer) into dst (a panel-sized buffer); finish: block until the GPU is done */
 int shader_draw(uint32_t sh, int sw, int shh, int sp, uint64_t sgen, uint32_t dh, int dw, int dhh, int dp, uint64_t dgen, int finish) {
     gimg *s = image_for(sh, sw, shh, sp, sgen, 0), *d = image_for(dh, dw, dhh, dp, dgen, 1);
