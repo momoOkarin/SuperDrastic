@@ -1558,7 +1558,8 @@ the sound of the first 25-40 emulated seconds is the baseline's byte for byte (5
 | drawn frames a second, 0.8.0.4 → this build | 46 → 32 | 49 → 22 | 36 → 35 | 49 → 48 | 60 → 59 | 43 → 43 |
 
 Zelda: Phantom Hourglass and Metroid Prime Hunters gain nothing: they capture the display in every frame (255k and
-328k lines of the 40 s drawn in place), so every frame is drawn and waited for as before — the next thing to take on.
+328k lines of the 40 s drawn in place), so every frame was drawn and waited for as before: taken on in the next section (63 and 102 on the same 30 s from boot
+now).
 Professor Layton is at the speed asked for (180) with a frame a refresh, as its 60 drawn frames a second say. (The
 first run of this comparison, earlier on 2026-12-19, was at the owner's `kms.ff_speed=2` and from the boot frame — a
 slip of its script, `dev.sh`'s settle argument left out and the first setting of each list taken for it: 82 → 109,
@@ -1605,6 +1606,14 @@ White's map swaps its 3D frame every other DS frame, and its rate moved from 29.
 *Above 60*: at normal speed the emulator runs one DS frame a panel refresh (`kms.pace`; 59.999 Hz here), so its rate
 is the panels' and there is nothing above 60 to cap.
 
+**The counter's card and its label, the next day (2026-12-20)**, after the owner's next report (the black bar and its
+border in the way; "sometimes emu isn't shown"): the card is gone, the words alone over the game's picture, each with a
+dark outline a pixel wide (of the 640-wide design), so that they read over snow and over a night scene alike
+(`ov_text_outlined`; 24-27% of the strip the card covered whole). And the emulator's number always carries its label:
+it had stood alone as "60.0 FPS" whenever there was no second number to put beside it (a scene whose 3D runs at the
+emulator's rate, or no 3D), which looked like a counter that had lost its "emu". It reads "emu 60.0" alone, "30 FPS  emu
+60" with the game's own rate, "emu 151.9  >> 3x" fast-forwarding. `tests/menu_fps_test.c` measures it.
+
 **Measured on the handheld and left out: the emulator thread's own savings.** Each exact, each checked under qemu-user
 byte for byte, each also on the handheld (sound tap, checksums): the Timestamp's address kept in a register across
 linked blocks (`jit.tsreg`, three fixes before it ran), the ARM7's slice chain (`jit.slice_chain7`), the divider's and the
@@ -1635,6 +1644,108 @@ and `.ref/melonDS-perf` (`perf-lin`) with their reports (`.ref/notes/perf/impl-*
 qemu-user against the reference hashes in `qemu-ref.txt`), `qsettings.sh`, `dev.sh` + `kit/dev-run.sh` (a run on the
 handheld from a restored state, another game under a known game's path, the game's page's shader for a run), `validate.sh` (sound tap and 3D checksums
 against the baseline's), `ffsum.sh`, `longsum.sh`, `sum1.py` (a run on a line), `queue6.sh`, `queue7.sh`/`queue7b.sh`
-(other games), `queue9.sh`, `queue11.sh` (the shader), `queue12.sh` (the FPS counter), `queue13.sh` (the micro-optimizations, five runs each), `mk-bds-patches.sh`; the analysis
+(other games), `queue9.sh`, `queue11.sh` (the shader), `queue12.sh` (the FPS counter), `queue13.sh` (the micro-optimizations, five runs each), `queue14*.sh`/`queue15.sh`/`queue16*.sh` and `qemu-cap*.sh`
+(the display-capture games: profiles, the handheld, the comparisons under qemu), `ftsum.py` (runs aligned by game
+content), `mk-bds-patches.sh`; the analysis
 reports in `.ref/notes/perf/` (`BRIEF.md`, `gengis.md`, `2d-shader.md`, `jit.md`,
 `core.md`, `ff-pipeline.md`).
+
+## Games that capture the display: the emulator's thread draws the native line, the 2D thread the screen's (2026-12-20, the capture round; RG DS Plus)
+
+Zelda: Phantom Hourglass and Metroid Prime Hunters gained nothing from the fast-forward round (the table above). Both
+set the display capture (DISPCAPCNT) in every frame: the DS copies each scanline of engine A's picture, as it is
+scanned out, into VRAM, and the game draws from that copy. The copy is something the game reads, so it is emulation:
+it has to be there, byte for byte, at the line's time. This section is about making it cheap.
+
+**What was wrong.** The 2D engine (`render.2d_thread`) hands each line to the 2D thread and goes on. A line a capture
+reads cannot be handed over: it is drawn on the emulator's thread, at the line's time, so that the capture finds it.
+Until now it was drawn whole: `SetAInPlace` drained the 2D thread, made the engine write unit A's copies directly,
+drew the 4x line (16 quarter composites, 4 KB written to the framebuffer at `render.scale=4`), captured its first
+256 pixels and dropped the rest. The frontend helped none: a frame with a capture pending was always drawn and waited
+for (`ff_draw_frame`'s `capture`, `wait_render()`), as before `kms.ff_render`. So in these two games every frame was a
+0.8.0.4 frame. On the handheld (the release build 0.8.0.5, `prof.hz=1000`): 52% and 67% of the emulator's thread in
+that drawing, 38.8 and 45.8 emulated frames a second at normal speed (the games at two thirds and three quarters of
+their speed, a slow motion 0.8.0.4 had too), 38 and 45 in fast-forward.
+
+**`render.cap_native` (default on).** The line a capture reads is drawn at the DS's resolution alone, on the
+emulator's thread, by a second renderer of unit A (`Rend2D_A0`) that reads the GPU's memory as it is at the line: one
+composite, no framebuffer written. Unit A's lines for the screen are the 2D thread's as in any other frame (it
+composites them from the job's registers and 3D rows); nothing is drained or invalidated for a capture any more. The
+sprite lines those captured lines composite are made the same way, by the second renderer. A frame that is not drawn
+(`kms.ff_draw`, `kms.autoskip`) makes its captured lines alone: the changes of its memory go to the 2D thread in a job
+at VBlank, and the frontend neither draws a frame for a capture nor waits for a drawn one (`Emu::cap_native()`).
+A frame that captures has its 3D started at line 215 as a drawn frame has: with the lazy start it was asked for at
+line 0, the render threads could not keep up with the emulator's thread through the frame, and that thread drew bins
+itself while it waited (2-3 ms a frame in Phantom Hourglass).
+
+**`render.gengis_ff_help` (default 0).** In fast-forward the emulator's thread waits for a Gengis bin it needs instead
+of drawing one itself, as `render.gengis_help=1` has it do at other times. (`perf/queue16.sh`, `queue16b.sh`,
+`queue17.sh`: every run of a game compared over the same emulated frames.) At normal speed the helping is worth 14-18%
+in Phantom Hourglass's capture scenes — without it the emulator's thread is 541 ms/s busy instead of 930 and the game
+runs at 45-52 emulated frames a second instead of 56 — but in fast-forward, where that thread goes from one frame to
+the next with nothing to spare, it was busy a third more of its time for fewer frames with it:
+
+| fast-forward 3x, two runs each (emulated frames a second) | with the helping (0.8.0.5) | waiting (`render.gengis_ff_help`) |
+|---|---|---|
+| Zelda: Phantom Hourglass, its capture scenes | 64.4, 53.2 | 69.9, 67.7 |
+| Metroid Prime Hunters | 122.7, 121.1 | 135.0, 136.6 |
+| Pokémon White (the owner's scene: that thread has no bin to wait for) | 143.8, 142.5 | 145.8, 142.1 |
+
+So the frontend tells the emulator when it fast-forwards (`Emu::set_fast_forward`, between frames), and at normal
+speed nothing changes. `render.gengis_wake=3` was measured too (every render thread at each frame's start): two passes
+that agree on nothing (−11% and +2% at normal speed, +15% and +7% in fast-forward, in the spread of the default's own
+two, 64.4 and 53.2); it stays 1.
+
+**Exactness.** Under qemu-user (`perf/qemu-cap-all.sh`, `-more.sh`, `-pics.sh`; `render.2d_thread=on`, 4x, Gengis,
+the clock fixed, from boot): Pokémon White against the reference hashes (audio and RAM); in both games, with it off
+and on, the main RAM, the VRAM (every bank, the palette, OAM: `headless.vram_hash`), and the sound of 1,500 frames
+are the same byte for byte, and so are the 10 pictures dumped along the run (`headless.dump_dir`); the release
+binary's run against this build's; every frame drawn against three of four not drawn (`headless.undraw_every=4`); a
+savestate saved and loaded back at frame 700. All of it once more on the final build, with `render.gengis_ff_help` and
+the counter's change in. On the handheld, `render.cap_verify` (every captured line also drawn the old way, the native
+line against quarter 0 of it): 196,608 lines checked in Phantom Hourglass, 131,072 again on the final build, 65,536 in
+Hunters, 0 differ. The final build as the fast-forward round's was: the sound tap of 45 emulated seconds of fast-forward
+in Pokémon White (5,898,240 bytes) and 34 3D checksum windows the 0.8.0.4 binary's; the six games' sound from boot the
+baseline's byte for byte.
+
+**Measured** (the handheld, from boot with no save, the title and the demo that follows it, the clock pinned at
+1608 MHz, the shader `nds-color`; normal speed from at most 60 °C after the soak, fast-forward 3x from the first frame
+from at most 50 °C; 15 s to settle and 25 s read; every line: every window's emulated frames a second):
+
+| | 0.8.0.5 | this build |
+|---|---|---|
+| Zelda: Phantom Hourglass, normal speed | 58.7 47.9 38.8 38.8 38.9 38.9 39.1 39.1 33.2 32.3 30.8 29.2 | 58.6 60.0 60.0 60.0 59.8 54.6 48.8 53.9 53.9 |
+| Zelda: Phantom Hourglass, fast-forward 3x | 38 (35.0 … 29.5 window by window, the profiler on) | 91.5 77.7 51.9 56.8 43.8 |
+| the same, held for 150 s | — | 93.0 78.6 52.8 56.9 44.2 44.1 50.6 51.1 65.5 83.4 48.2 53.9 43.4 40.0 55.1, then 175.6 182.8 … once the demo leaves its capture scenes |
+| Metroid Prime Hunters, normal speed | 47.1 45.8 48.2 47.3 46.5 45.1 46.8 43.7 42.9 46.8 43.9 42.5 47.9 47.3 44.6 | 59.1 60.0 60.0 58.3 56.2 53.6 61.3 60.0 60.0 60.0 60.0 |
+| Metroid Prime Hunters, fast-forward 3x | 45 | 72.8 56.1 53.0 74.3 145.8 151.7 142.2 |
+
+In the six games' table (30 s from boot, 10 s to settle): Phantom Hourglass 40 → 63, Hunters 44 → 102.
+
+- Hunters is at its speed at normal speed (one window at 53.6), where it was at three quarters. In fast-forward it runs
+  at 146-152 where it captures and its 3D is light, 53-74 where both are heavy: 45 before.
+- Phantom Hourglass is at 60 through its light scenes at normal speed, 49-55 in the heaviest one (38.8 before); in
+  fast-forward 44-57 in that one (38 before), 78-93 around it, the speed asked for once the demo has no capture. Its
+  capture scenes are heavy in 3D: every frame has a complete 4x raster for its captured lines' rows, drawn or not (36
+  ms of Gengis a frame), and the emulator's thread, which needs each row at its line, waits for the render threads
+  there: 819 ms/s busy in fast-forward (918-934 at normal speed, where it draws bins itself too). The threads in
+  fast-forward: the emulator's 819 ms/s, Gengis 2085, the 2D thread 287 — 3.2 cores. Held for 150 s from 50 °C, the SoC
+  came to 70.0 °C once and the cooling states to 2 for ten seconds (one of them at 1416 MHz).
+- The other four games of the table above capture nothing: unchanged (Mario Kart DS 129.8, New Super Mario Bros. 108.9,
+  Castlevania 175.5, Professor Layton 179.0 in this build's run; 0.8.0.5's 129, 109, 176, 179).
+
+**What is left, and why it was not done.** (1) The captured line still composites the 3D layer's row at the line's
+time, so in these games the emulator's thread stays bound to the rasterizer's progress. It could be deferred: draw the
+2D layers under the 3D at the line, composite the row when it arrives, write the capture before anything reads that
+VRAM (the CPU, a DMA, the 2D engines as a background or a texture, the 3D as a texture, a savestate) — every reader
+of VRAM would flush first, as DraStic renders up to the current line before a DMA that touches VRAM
+(`.ref/notes/perf/gamma-drastic.md`). That takes the heaviest scene's 49-55 to 60 at normal speed; in fast-forward it
+changes little, because (2) a captured frame needs its rows whether it is shown or not, so fast-forward in these games
+is bounded by the 4x rasterization itself: 36 ms of Gengis a frame is 75-110 emulated frames a second by its arithmetic
+on the cores there are, at a heat the SoC does not keep. (3) Drawing those frames's 3D at the DS's resolution alone for
+the capture is not exact: the capture reads quarter 0 of the 4x picture, whose antialiased edges and edge marking are
+made from the neighbouring subpixels, the kernels are generated NEON over whole units, and a 1x render is not that
+quarter. (4) The 3D on the GPU, as GammaOS's DS emulators draw it: measured on this handheld
+(`.ref/notes/perf/gamma.md`, `perf/gpubench.c`) — a DS pixel's work over 1024x768 costs the Mali-G52 7-13 ms a frame
+at its highest clock, the bytes of a frame take 130 ms to come back to the CPU, the firmware's Mesa has no Vulkan —
+not taken on.
