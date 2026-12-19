@@ -1178,6 +1178,9 @@ bool Emu::load_rom(const std::string& path) {
     // core.fast_divsched: the divider's or square root's start cancels and reschedules its event in one pass instead
     // of two (exact: the same scheduler state; off this round)
     nds_->FastDivSched = cfg_.flag("core.fast_divsched", false);
+    // core.fast_sqrt: the square root from the host's double sqrt with an exact fix-up, not the bit-serial loop
+    // (exact: the same result for every input, checked exhaustively for the 32-bit mode; off this round)
+    nds_->FastSqrt = cfg_.flag("core.fast_sqrt", false);
 
     RendererSettings rs{};
     rs.ScaleFactor = 1;
