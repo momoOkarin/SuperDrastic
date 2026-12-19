@@ -371,7 +371,13 @@ void Gl3DBackend::GlShutdown() {
     glDeleteTextures(2, ClearBitmapTex);
     glDeleteBuffers(1, &ShaderConfigUBO);
     glDeleteSamplers(9, Samplers);
-    for (GLuint p : {ClearShaderPlain, ClearShaderBitmap, RenderShader[0], RenderShader[1], FinalPassEdgeShader, FinalPassFogShader})
+    for (const GLuint p : ClearShaderPlain)
+        if (p) glDeleteProgram(p);
+    for (const GLuint p : ClearShaderBitmap)
+        if (p) glDeleteProgram(p);
+    for (const GLuint p : RenderShader)
+        if (p) glDeleteProgram(p);
+    for (GLuint p : {FinalPassEdgeShader, FinalPassFogShader})
         if (p) glDeleteProgram(p);
 }
 
