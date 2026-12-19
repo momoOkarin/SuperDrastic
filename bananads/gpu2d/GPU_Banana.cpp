@@ -2551,6 +2551,11 @@ void BananaRenderer::VBlank()
 {
     // the frame's last lines: drawn while the emulator runs VBlank
     FlushPending();
+    if (BananaCapLog) {   // (render.cap_log: what the frame that ended showed, for the capture games' frame patterns)
+        const long long t = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        Platform::Log(Platform::LogLevel::Info, "[cap] %lld dispcnt %08x%s capture %d cnt %08x drawn %d\n", t, GPU.GPU2D_A.DispCnt,
+                      (GPU.GPU2D_A.DispCnt & 8) ? " 3d-on" : " 3d-off", GPU.CaptureEnable, GPU.CaptureCnt, DrawFrame);
+    }
     if (CapLogged)
     {
         // (render.cap_native: a frame that wasn't drawn wrote the changes of the captured lines' memory to the

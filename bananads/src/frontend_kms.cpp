@@ -1062,26 +1062,33 @@ struct Display {
             if (touched) touched(b->map);
         }
         // kms.frame_dump=<file>: the top panel's picture with its overlay as it goes to the screen, written once, three
-        // seconds after the first one (XRGB8888, w x h, a row of w pixels a line): to look at what was drawn (tests)
+        // seconds after the first one (XRGB8888, w x h, a row of w pixels a line): to look at what was drawn (tests).
+        // kms.frame_dump_seq=N with it: N frames in a row from then on, <file>.0 to <file>.N-1, a line each (the time
+        // since the first frame), a repeated frame a repeated picture; kms.frame_dump_at=<ms>: when the first is written
         if (!dump_path.empty() && b && b->map) {
             const long long t = now_us();
             if (!dump_first) dump_first = t;
-            if (t - dump_first >= 3000000) {
-                if (FILE* f = fopen(dump_path.c_str(), "wb")) {
+            if (t - dump_first >= (long long)dump_at * 1000 && (dump_k == 0 || ++dump_seen >= dump_every)) {
+                dump_seen = 0;
+                const std::string path = dump_seq ? dump_path + "." + std::to_string(dump_k) : dump_path;
+                if (FILE* f = fopen(path.c_str(), "wb")) {
                     std::vector<uint32_t> row((size_t)b->w);
                     for (uint32_t y = 0; y < b->h; y++) {
                         row_to32(*b, y, row.data(), b->w);
                         fwrite(row.data(), 4, (size_t)b->w, f);
                     }
                     fclose(f);
-                    Log(LogLevel::Info, "[kms] frame_dump: %s, %ux%u, written on the presenter's thread\n", dump_path.c_str(), b->w, b->h);
-                } else Log(LogLevel::Warn, "[kms] frame_dump: %s not opened\n", dump_path.c_str());
-                dump_path.clear();
+                    if (dump_seq) Log(LogLevel::Info, "[kms] frame_dump: %s at %.1f ms\n", path.c_str(), (t - dump_first) / 1000.0);
+                    else Log(LogLevel::Info, "[kms] frame_dump: %s, %ux%u, written on the presenter's thread\n", dump_path.c_str(), b->w, b->h);
+                } else Log(LogLevel::Warn, "[kms] frame_dump: %s not opened\n", path.c_str());
+                if (!dump_seq || ++dump_k >= dump_seq) dump_path.clear();
             }
         }
     }
     std::string dump_path;   // kms.frame_dump
     long long dump_first = 0;
+    int dump_at = 3000, dump_seq = 0, dump_k = 0, dump_every = 1, dump_seen = 0;   // kms.frame_dump_at (ms), _seq (frames to
+    // write), _every (a frame of them every N shown: a span longer than the run can hold)
     // kms.commit_thread: the commits made blocking, on a thread of their own at SCHED_FIFO. A nonblocking commit
     // programs the display in a kernel worker (an ordinary-priority kworker): with every core busy at 4x (the Gengis
     // threads, the 2D thread) it ran late, and frames committed up to 5.5 ms before the top panel's vblank were shown
@@ -2194,6 +2201,9 @@ int run_kms(Emu& emu, const Config& cfg) {
 #endif
     dp.shot_dir = cfg.str("screenshot.dir", "/data/screenshots");  // F + L2's PNGs (RetroArch's go there too)
     dp.dump_path = cfg.str("kms.frame_dump", "");
+    dp.dump_at = (int)cfg.num("kms.frame_dump_at", 3000);
+    dp.dump_seq = (int)cfg.num("kms.frame_dump_seq", 0);
+    dp.dump_every = (int)cfg.num("kms.frame_dump_every", 1);
     dp.shot_game = emu.game();
     GovFeed feed;
     feed.scale = emu.scale();

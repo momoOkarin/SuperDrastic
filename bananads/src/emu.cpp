@@ -1196,6 +1196,8 @@ bool Emu::load_rom(const std::string& path) {
     // Metroid Prime Hunters, which capture every frame, 52-67% of that thread, 39-46 emulated frames a second at
     // normal speed and none of fast-forward's gain
     melonDS::BananaCapNative = cfg_.flag("render.cap_native", true);
+    // render.cap_log (tests): a [cap] line a frame with engine A's DISPCNT and the capture's state
+    melonDS::BananaCapLog = cfg_.flag("render.cap_log", false);
     // render.2d_hires_shown: at 2x, unit A's quarters 1-3 composited only on lines whose display mode shows unit A (on)
     melonDS::BananaHiresShown = cfg_.flag("render.2d_hires_shown", true);
 #else

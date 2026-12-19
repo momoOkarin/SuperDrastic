@@ -146,6 +146,7 @@ void Banana2DVerifyCount(int what, bool same)
 bool Banana3DShare = true;
 bool Banana3DWait2D = true;
 bool BananaCapNeedA = false;
+bool BananaCapLog = false;
 bool BananaCapNative = true;
 bool BananaHiresShown = true;
 
