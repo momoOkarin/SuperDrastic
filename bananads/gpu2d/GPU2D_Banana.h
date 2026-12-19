@@ -126,6 +126,22 @@ public:
     void DrawScanlineFrom(u32 line, const Banana2DRegs& regs, const u32* line3d, const u32* const* q3d = nullptr,
                           u32* dstOverride = nullptr);
     void ScanlineState(const Banana2DRegs& regs);  // render.2d_skip: DrawScanlineFrom's state, without drawing
+    // render.2d_skip_a: one 3D line's split products (PrepareSplit's), kept so the line can be redrawn from the
+    // cache when only its 3D rows changed (BananaRenderer::DrawACached): nothing here reads the 3D layer, and the
+    // effect constants are the key's registers. ~5.4 KB a line, ~1.0 MB for the 192 lines
+    struct SplitSave
+    {
+        alignas(16) u32 BelowTop[256];
+        alignas(16) u32 BelowSec[256];
+        alignas(16) u32 AboveTop[256];
+        alignas(16) u32 AboveSec[256];
+        alignas(16) u32 Win3D[256];
+        alignas(16) u8 WindowMask[256];
+    };
+    void SplitCapture(SplitSave& s) const;                 // after a drawn line whose split ran (SplitWas 1)
+    bool SplitRestore(const Banana2DRegs& regs, const SplitSave& s);  // the products back; false: not a split line
+    void SplitQuarters(const u32* line3d, const u32* const* q3d);     // a restored split against the line's 3D rows
+    int SplitWas = 0;   // the line DrawScanlineFrom just drew: 1 split (cacheable), 2 3D drawn without one, 0 none
     bool InCopies(const void* p) const;
     int CopyRegion(const void* p) const;
     // render.2d_skip at 3x/4x (fast paths): what a scanline reads of the sprite line drawn before it, kept per line

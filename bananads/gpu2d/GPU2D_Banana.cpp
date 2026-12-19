@@ -131,10 +131,10 @@ bool Banana2DFast = true;
 bool Banana2DVerify = false;
 
 // render.2d_verify's counters: per check, lines checked and lines that differed; a log line every 2^16 checks
-static std::atomic<u64> VerifyN[5], VerifyBad[5];
+static std::atomic<u64> VerifyN[6], VerifyBad[6];
 void Banana2DVerifyCount(int what, bool same)
 {
-    static const char* const names[5] = { "raw3d-win", "emit-a", "emit-b", "b-cache", "rgb565" };
+    static const char* const names[6] = { "raw3d-win", "emit-a", "emit-b", "b-cache", "rgb565", "a-cache" };
     u64 n = ++VerifyN[what];
     if (!same) VerifyBad[what]++;
     if (!same && VerifyBad[what] <= 4)
@@ -2954,6 +2954,7 @@ void BananaRenderer2D::DrawScanlineFrom(u32 line, const Banana2DRegs& regs, cons
     Line3D = line3d;
     u32* dst = dstOverride ? dstOverride : Parent.Output2D[GPU2D.Num];
     HiLines = 1;
+    SplitWas = 0;   // (render.2d_skip_a: what kind of line this was; the tails below know)
 
     if (!R.Enabled)
     {
@@ -3071,6 +3072,7 @@ void BananaRenderer2D::DrawScanlineFrom(u32 line, const Banana2DRegs& regs, cons
     // A and shows the VRAM bank it captured into, every line on the emulator's thread)
     if (!q3d || !drew3d || (BananaHiresShown && ((R.DispCnt >> 16) & 0x3) != 1))
     {
+        SplitWas = drew3d ? 2 : 0;
         CompositeTo(dst);
         if (Banana2DVerify && Raw3D && WindowsOn)
         {
@@ -3088,10 +3090,12 @@ void BananaRenderer2D::DrawScanlineFrom(u32 line, const Banana2DRegs& regs, cons
         if (sp == 2)
         {
             // (a full layer covers the 3D one: every quarter's picture is quarter 0's, which EmitAN repeats)
+            SplitWas = 2;
             CompositeTo(dst);
             if (Banana2DVerify) VerifyRaw3D(dst, q3d, true);
             return;
         }
+        SplitWas = 1;
     }
     CompositeTo(dst);
     for (int q = 1; q < HiN; q++)
@@ -3108,6 +3112,7 @@ void BananaRenderer2D::DrawScanlineFrom(u32 line, const Banana2DRegs& regs, cons
     HiLines = HiN;
     bool split = SplitReady;
     SplitReady = false;
+    if (!split) SplitWas = 2;   // (2x, or 3D through BGLine(0), or the portable compositor: no split products)
     if (Banana2DVerify && Raw3D && (WindowsOn || split)) VerifyRaw3D(dst, q3d, false);
 }
 
@@ -3131,6 +3136,57 @@ void BananaRenderer2D::VerifyRaw3D(const u32* dst, const u32* const* q3d, bool a
     Raw3D = true;
     Line3D = q3d[0];
     Banana2DVerifyCount(0, same);
+}
+
+// render.2d_skip_a: the split products of the line just drawn (PrepareSplit left them: SplitWas 1) kept, so a later
+// line with the same 2D inputs (BananaRenderer::DrawACached's key) can composite its quarters against its own 3D
+// rows without drawing the layers again. The window mask too: the effects passes apply it to blending/brightness
+void BananaRenderer2D::SplitCapture(SplitSave& s) const
+{
+    memcpy(s.BelowTop, BelowTop, sizeof(s.BelowTop));
+    memcpy(s.BelowSec, BelowSec, sizeof(s.BelowSec));
+    memcpy(s.AboveTop, AboveTop, sizeof(s.AboveTop));
+    memcpy(s.AboveSec, AboveSec, sizeof(s.AboveSec));
+    memcpy(s.Win3D, Win3D, sizeof(s.Win3D));
+    memcpy(s.WindowMask, WindowMask, sizeof(s.WindowMask));
+}
+
+// the products of a cached line put back, with the split state as PrepareSplit left it (the effect constants the
+// passes read are R's, and SplitSecond/SplitWin are functions of the key's registers). false: the line can't be
+// the save's (unit off or forced blank: never a split line)
+bool BananaRenderer2D::SplitRestore(const Banana2DRegs& regs, const SplitSave& s)
+{
+    if (!regs.Enabled || regs.ForcedBlank)
+        return false;
+    R = regs;
+    Raw3D = true;
+    WindowsOn = (regs.DispCnt & 0xE000) != 0;
+    SplitReady = true;
+    SplitSecond = (regs.BlendCnt & 0x3F00) != 0;
+    SplitWin = WindowsOn ? Win3D : nullptr;
+    memcpy(BelowTop, s.BelowTop, sizeof(s.BelowTop));
+    memcpy(BelowSec, s.BelowSec, sizeof(s.BelowSec));
+    memcpy(AboveTop, s.AboveTop, sizeof(s.AboveTop));
+    memcpy(AboveSec, s.AboveSec, sizeof(s.AboveSec));
+    memcpy(Win3D, s.Win3D, sizeof(s.Win3D));
+    memcpy(WindowMask, s.WindowMask, sizeof(s.WindowMask));
+    return true;
+}
+
+// the quarters of a restored split: quarter 0 into Output2D, the others into HiOut, each against its own 3D rows —
+// the tail of DrawScanlineFrom's split path, whose per-layer work the cache hit skipped
+void BananaRenderer2D::SplitQuarters(const u32* line3d, const u32* const* q3d)
+{
+    Line3D = line3d;
+    CompositeTo(Parent.Output2D[GPU2D.Num]);
+    for (int q = 1; q < HiN; q++)
+    {
+        Line3D = q3d[q];
+        CompositeTo(HiOut[q - 1]);
+    }
+    Line3D = line3d;
+    HiLines = HiN;
+    SplitReady = false;
 }
 
 // the layers drawn by DrawScanlineFrom composited into dst, with the colour effects
