@@ -67,6 +67,12 @@
 #endif
 #define GX_BL (16 * GX_SCALE / GX_SUB)
 _Static_assert(GX_H / GX_BL == (192 / 16) * GX_SUB, "the bins");  /* (GX_NBINS expands with this file's GX_H, GX_BL) */
+/* render.gengis_trimtrl is 4x only: 3x's gx_brk3 proof covered the batch breaks alone, not the trim */
+#if GX_SCALE == 4
+#define GX_TRLTRIM gx_trimtrl
+#else
+#define GX_TRLTRIM 0
+#endif
 
 _Static_assert(offsetof(gx_texture, texels) == 0x10 && offsetof(gx_texture, palette) == 0x18 &&
                offsetof(gx_texture, width) == 0x40 && offsetof(gx_texture, height) == 0x42 &&
@@ -88,9 +94,10 @@ uintptr_t ds_base;
 uint32_t gx_tabs[GX_TABS_N];
 int gx_defer;
 int gx_stats;
-__thread unsigned long gx_px_opa, gx_px_trl, gx_lines;
+__thread unsigned long gx_px_opa, gx_px_trl, gx_px_trlov, gx_lines;
 int gx_zva;
 int gx_trim = 1;
+int gx_trimtrl;                         /* render.gengis_trimtrl: 4x's translucent batches end at unit tops, context lines trimmed */
 int gx_skipid;                          /* render.gengis_skipid: a unit no translucent polygon reaches skips its id memset */
 __thread unsigned long gx_idskip;       /* (render.gengis_stats: those units a frame, summed over the threads) */
 /* rast.c's (RAST_STATS: the opaque pixels written, which fused.c counts when it is set) */
@@ -294,7 +301,13 @@ static void gx_polygon(gx_t *H, const gx_poly *p, unsigned bin_top, unsigned bin
         const uint16_t *cnt = (const uint16_t *)(sp + 9 * GX_SPS);
         unsigned long n = 0;
         for (int k = 0; k < nl; k++) n += cnt[2 * k];
-        if (flags & GXF_TRANSLUCENT) gx_px_trl += n; else gx_px_opa += n;
+        if (flags & GXF_TRANSLUCENT) {
+            gx_px_trl += n;
+            /* the pixels on the two context lines (render.gengis_trimtrl's saving today: the unit above or below
+             * rasterizes them again as its own last or first line; with the setting on, none are left here) */
+            if (line0 == 0) gx_px_trlov += cnt[0];
+            if (line0 + (unsigned)nl == GX_CL) gx_px_trlov += cnt[2 * (nl - 1)];
+        } else gx_px_opa += n;
         gx_lines++;
     }
     if (gx_lazy_on) gx_lazy_spans(H, sp, line0, nl);
@@ -392,6 +405,16 @@ void gx_render_bin(const gx_frame *f, unsigned bin, uint32_t *out)
     const int lb = (int)hy0 - 1;                                    /* context line l is frame line lb + l */
 #if GX_SCALE == 3
     gx_brk = (unsigned)gx_brk3; gx_brk_lb = lb;
+#elif GX_SCALE == 4
+    /* render.gengis_trimtrl: translucent batches end at every 8-line unit's top line (gx_brk3's mechanism at 4x),
+     * in the units and in their 32-line bins alike, so that each unit's translucent batches are self-contained: a
+     * bin's last line is a batch end (the quirk's tail_id reads the line's own depths, fused.c), never a batch
+     * continuing onto the context line below (which read that line's depths). That makes the two context lines
+     * trimmable for translucent polygons too (their gx_polygon call below takes trim): what the 3x change's proof
+     * went through (docs/SETTINGS.md's render.gengis_units_low), now at 4x. 8 lines whatever the units (gx4e's 8,
+     * gx4q's 16, gx4's 32: all multiples of 8), so every unit size's batches break alike and the unit sizes stay
+     * picture-identical to each other with the setting on */
+    gx_brk = gx_trimtrl ? 8 : 0; gx_brk_lb = lb;
 #else
     gx_brk = 0;
 #endif
@@ -427,8 +450,12 @@ void gx_render_bin(const gx_frame *f, unsigned bin, uint32_t *out)
         const unsigned below = hy0 + GX_BL;                          /* the frame line of the context line below */
         if (bin_bot == below + 1) {
             trim |= 2;
-            for (unsigned i = nopa; i < f->npolys; i++)
-                if ((yr[i] >> 16) > below && (yr[i] & 0xffff) <= below) { trim &= ~2u; break; }
+            /* render.gengis_trimtrl: with the batches ending at the unit tops (gx_brk above), the id quirk of the
+             * bin's last line no longer reads the line below, and the context lines are trimmed for the
+             * translucent polygons too (their gx_polygon call below takes trim), so nothing keeps the line below */
+            if (!GX_TRLTRIM)
+                for (unsigned i = nopa; i < f->npolys; i++)
+                    if ((yr[i] >> 16) > below && (yr[i] & 0xffff) <= below) { trim &= ~2u; break; }
         }
     }
     for (unsigned i = 0; i < nopa; i++) {
@@ -460,7 +487,7 @@ void gx_render_bin(const gx_frame *f, unsigned bin, uint32_t *out)
             for (unsigned i = nopa; i < f->npolys; i++) {
                 const uint32_t y = yr[i];
                 if ((y >> 16) <= bin_top || (y & 0xffff) >= bin_bot) continue;
-                gx_polygon(H, &f->polys[i], bin_top, bin_bot, lb, f->d3, 0, 0, wtop, wbot);
+                gx_polygon(H, &f->polys[i], bin_top, bin_bot, lb, f->d3, 0, GX_TRLTRIM ? trim : 0, wtop, wbot);
             }
             gx_lzid_on = 0;
         }

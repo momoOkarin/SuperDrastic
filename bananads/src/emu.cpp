@@ -1242,6 +1242,7 @@ bool Emu::load_rom(const std::string& path) {
         GengisRenderer3D::Zva = (int)cfg_.num("render.gengis_zva", 1);
         GengisRenderer3D::Trim = (int)cfg_.num("render.gengis_trim", 1);
         GengisRenderer3D::SkipId = (int)cfg_.num("render.gengis_skipid", 0);
+        GengisRenderer3D::TrimTrl = (int)cfg_.num("render.gengis_trimtrl", 0);
         GengisRenderer3D::Reuse = (int)cfg_.num("render.gengis_reuse", 1);
         // render.edge_marking, render.fog: off leaves the effect out even where the game turns it on (outlines
         // round 3D models; distance fog)

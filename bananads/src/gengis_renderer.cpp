@@ -33,6 +33,7 @@ GengisRenderer3D::GengisRenderer3D(melonDS::GPU3D& gpu3D, int threads, bool defe
     gx_zva = Zva;
     gx_stats = Stats != 0;
     gx_trim = Trim;
+    gx_trimtrl = TrimTrl;
     gx_skipid = SkipId;
     gx_hrneon = HrNeon < 0 ? Scale_ >= 2 : HrNeon != 0;   // (2x too since 2026-11-01: dsreal v3's shadow volumes, -16% Gengis)
     gx_lazy = Lazy < 0 ? Scale_ >= 3 : Lazy != 0;
@@ -492,6 +493,7 @@ int GengisRenderer3D::Crc = 0;
 int GengisRenderer3D::TexInval = 1;
 int GengisRenderer3D::Zva = 1;
 int GengisRenderer3D::Trim = 1;
+int GengisRenderer3D::TrimTrl = 0;
 int GengisRenderer3D::SkipId = 0;
 int GengisRenderer3D::Reuse = 1;
 bool GengisRenderer3D::LazyStart = false;
@@ -597,9 +599,10 @@ bool GengisRenderer3D::RenderOne(bool emu) {
     }
     if (Stats) {
         StPxOpa.fetch_add(gx_px_opa, std::memory_order_relaxed); StPxTrl.fetch_add(gx_px_trl, std::memory_order_relaxed);
+        StPxTrlov.fetch_add(gx_px_trlov, std::memory_order_relaxed);
         StPolyLines.fetch_add(gx_lines, std::memory_order_relaxed);
         StIdSkip.fetch_add(gx_idskip, std::memory_order_relaxed);
-        gx_px_opa = gx_px_trl = gx_lines = 0;
+        gx_px_opa = gx_px_trl = gx_px_trlov = gx_lines = 0;
         gx_idskip = 0;
         const uint64_t t = ThreadNs() - b0;
         StBinNs.fetch_add(t, std::memory_order_relaxed);
@@ -802,15 +805,15 @@ void GengisRenderer3D::StatsLine() {
     const double n = (double)Stats;
     Platform::Log(Platform::LogLevel::Info,
                   "[gengis-stats] %u rendered of %lu frames: bins %.3f ms/frame (max bin %.3f), convert %.3f ms (decode %.3f ms, "
-                  "%.1f tex %.0f texels), polys %.1f opa %.1f trl, clears %lu, emu wait %.3f ms/frame, d3 %04x, px %.0f opa %.0f trl, %.0f poly-bins, %.1f skipid, reused %.1f bins (checked bad %lu), why %lu %lu %lu %lu %lu %lu %lu %lu %lu %lu %lu, same-content decodes %lu\n",
+                  "%.1f tex %.0f texels), polys %.1f opa %.1f trl, clears %lu, emu wait %.3f ms/frame, d3 %04x, px %.0f opa %.0f trl (%.0f on the context lines), %.0f poly-bins, %.1f skipid, reused %.1f bins (checked bad %lu), why %lu %lu %lu %lu %lu %lu %lu %lu %lu %lu %lu, same-content decodes %lu\n",
                   Stats, StFrames, StBinNs.load() / n / 1e6, StBinMax.load() / 1e6, StConvNs / n / 1e6, StDecNs / n / 1e6,
                   StDecoded / n, StDecTexels / n, StOpa / n, StTrl / n, StClears, StWaitNs / (double)StFrames / 1e6,
-                  (unsigned)Frame.d3, StPxOpa.load() / n, StPxTrl.load() / n, StPolyLines.load() / n, StIdSkip.load() / n, StReused.load() / n, (unsigned long)StReuseBad.load(), StWhy[0], StWhy[1], StWhy[2], StWhy[3], StWhy[4], StWhy[5],
+                  (unsigned)Frame.d3, StPxOpa.load() / n, StPxTrl.load() / n, StPxTrlov.load() / n, StPolyLines.load() / n, StIdSkip.load() / n, StReused.load() / n, (unsigned long)StReuseBad.load(), StWhy[0], StWhy[1], StWhy[2], StWhy[3], StWhy[4], StWhy[5],
                   StWhy[6], StWhy[7], StWhy[8], StWhy[9], StWhy[10], StSameTex);
     StSameTex = 0;
     for (auto& w : StWhy) w = 0;
     StReused = 0;
-    StPxOpa = 0; StPxTrl = 0; StPolyLines = 0; StIdSkip = 0;
+    StPxOpa = 0; StPxTrl = 0; StPxTrlov = 0; StPolyLines = 0; StIdSkip = 0;
     StBinNs = 0; StBinMax = 0; StConvNs = StDecNs = StDecoded = StDecTexels = StOpa = StTrl = 0;
     StClears = 0; StWaitNs = 0; StFrames = 0;
 }
