@@ -23,6 +23,20 @@ from that handoff's own next-steps list:
 The stats line also says `wbuffer %d` now, which answers next-step (d)'s first question (does MKDS use
 W-buffer) from one device run.
 
+## Integration and where the queue stands
+
+The branch now merges mk4x/integ (cb3cb69: M2 gengis units/keyskip/vbwait, M4 kms.grid_cpu + kms.commit_thread,
+M5 the cpugov thermal cap and sched.emu_share, M6, the mkbench tools) - auto-merge clean, the gpu3d hooks
+re-checked in the merged files. The four patches of this round still apply on origin/mk4x/G2 in series; on the
+branch they sit under the integ merge.
+
+The CPU side's own queue, from docs/PERF.md after J3/J4 (both device-gated, which is why they are not here):
+the JIT's cycle budget in a register (0007+0009, -15-20% of JIT code), VRAM/OAM/palette stores inline
+(~150k/frame on cpubench), the divider's five StartDiv per divide, an adaptive scheduler slice; JIT exits are
+done (J3 0341-0346, J4 0361, gains measured small), superblocks measured not worth it. FF is emulation
+throughput, so those JIT items are FF items too - the first on-device bench session should run the ablation
+benchmark (`--benchmark N`) once with this branch to pick which of them pays for the next round.
+
 ## Not run yet - the measurement plan
 
 g2-a3's: mkbench MKDS 4x none with gpu3d=gl and gpu3d_finish=1 (with `render.gpu3d_mesa_debug=perf` Mesa's
