@@ -1,0 +1,26 @@
+From e12ffbe017a1be9667437c5abcfe9069edf43e13 Mon Sep 17 00:00:00 2001
+From: BananaDS <bananads@localhost>
+Date: Sat, 19 Dec 2026 16:00:00 +0000
+Subject: [PATCH 0445] jit.stats: the slicechain line's 9/7 labels, dropped
+ from the slice_chain7 commit's patch
+
+The format string kept two conversions for what the argument list (already
+committed) passes as four, so the chain7 counts printed under 'link req' and
+'linked'. The line now reads 'slicechain 9 N ok M 7 X ok Y'.
+---
+ src/ARMJIT_Stats.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/ARMJIT_Stats.cpp b/src/ARMJIT_Stats.cpp
+index 80623219..db768846 100644
+--- a/src/ARMJIT_Stats.cpp
++++ b/src/ARMJIT_Stats.cpp
+@@ -40,7 +40,7 @@ void JitStatsFrame(NDS&)
+     Log(LogLevel::Info, "[jit] stats %d frames, per frame: compiled 9:%.1f (thumb %.0f%%, %.1f instrs/block) 7:%.1f"
+         " (thumb %.0f%%) restored 9:%.1f 7:%.1f removed 9:%.1f 7:%.1f inval-addr %.1f resets %llu |"
+         " loop dispatch 9:%.0f 7:%.0f | ExitCheck 9:%.0f (to loop %.0f, on %.0f) 7:%.0f (to loop %.0f, on %.0f)"
+-        " DynExit 9:%.0f (to loop %.0f) 7:%.0f (to loop %.0f) | self loops 9:%.0f 7:%.0f | slicechain %.0f ok %.0f |"
++        " DynExit 9:%.0f (to loop %.0f) 7:%.0f (to loop %.0f) | self loops 9:%.0f 7:%.0f | slicechain 9 %.0f ok %.0f 7 %.0f ok %.0f |"
+         " link req %.1f linked %.1f\n",
+         JitStatsFrames, pf(JS_Compiled9), s[JS_Compiled9] ? 100.0 * s[JS_Thumb9] / s[JS_Compiled9] : 0.0,
+         s[JS_Compiled9] ? (double)s[JS_Instrs9] / s[JS_Compiled9] : 0.0, pf(JS_Compiled7),

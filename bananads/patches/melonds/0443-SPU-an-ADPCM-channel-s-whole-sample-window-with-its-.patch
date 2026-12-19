@@ -1,0 +1,194 @@
+From dcdffba8a77835e95500c9451171a2fcc2e7f1ac Mon Sep 17 00:00:00 2001
+From: BananaDS <bananads@localhost>
+Date: Sat, 19 Dec 2026 16:00:00 +0000
+Subject: [PATCH 0443] SPU: an ADPCM channel's whole sample window with its
+ state in registers (core.fast_adpcm, draft: no issue number yet)
+
+---
+ src/SPU.cpp | 142 +++++++++++++++++++++++++++++++++++++++++++++++++++-
+ src/SPU.h   |   5 ++
+ 2 files changed, 146 insertions(+), 1 deletion(-)
+
+diff --git a/src/SPU.cpp b/src/SPU.cpp
+index fa9a130c..91bca020 100644
+--- a/src/SPU.cpp
++++ b/src/SPU.cpp
+@@ -967,6 +967,145 @@ static const bool ADPCMTablesBuilt = [] {
+ 
+ template<u32 type> static s32 RunValid(SPUChannel& chan, u32 timer);
+ 
++// FastADPCM (core.fast_adpcm): RunSamples<2> that never hands back to RunValid: the header (Pos 0), the silent
++// samples 1-7, the loop's wrap and the one-shot end are the decode loop's own cases, and a FIFO refill calls
++// FIFO_BufferData with only the FIFO's position spilled around it (the decode state stays in registers, where
++// RunValid reloads and stores it for every sample). The order of the observable writes is NextSample_ADPCM's:
++// the one-sided clamps and the index clamp from the same tables, the loop-point record at Pos == LoopPos*2, the
++// wrap (repeat mode 1: restore, one byte read, no decode this sample), the one-shot end (repeat mode 2: output
++// 0, the rest of the window's overflows unconsumed, as RunValid's break), and repeat mode 0 past the end (Pos
++// advances, nothing else, output stays). FIFOLevel's u32 wrap below 0 is kept (it is what FIFO_ReadData does).
++[[gnu::noinline]] static s32 RunSamplesADPCM(SPUChannel& chan, u32 t)
++{
++    const u32 reload = chan.TimerReload;
++    const u32 total = chan.LoopPos + chan.Length;
++    const u32 record = chan.LoopPos << 1;
++    const u32 repeat = (chan.Cnt >> 27) & 0x3;
++    s32 pos = chan.Pos;
++    s32 cs = chan.CurSample;
++    s32 v = chan.ADPCMVal, idx = chan.ADPCMIndex;
++    u32 cur = chan.ADPCMCurByte;
++    u32 rp = chan.FIFOReadPos, level = chan.FIFOLevel;
++    const u8* const fifo = (const u8*)chan.FIFO;
++
++    // the window's overflows, counted as RunValid's loop would consume them
++    u32 n = 0;
++    for (u32 tt = t; tt >> 16; tt = reload + (tt - 0x10000)) n++;
++
++    while (n)
++    {
++        const s32 np = pos + 1;
++        if (np < 8) [[unlikely]]
++        {
++            // the note's start: the header's u32 at Pos 0, nothing else (CurSample stays)
++            t = reload + (t - 0x10000);
++            pos = np;
++            n--;
++            if (np == 0)
++            {
++                const u32 header = *(const u32*)&fifo[rp];
++                rp = (rp + 4) & 0x1F;
++                level -= 4;
++                if (level <= 16)
++                {
++                    chan.FIFOReadPos = rp; chan.FIFOLevel = level;
++                    chan.FIFO_BufferData();
++                    rp = chan.FIFOReadPos; level = chan.FIFOLevel;
++                }
++                v = (s32)(s16)(header & 0xFFFF);
++                idx = (header >> 16) & 0x7F;
++                if (idx > 88) idx = 88;
++                chan.ADPCMValLoop = v;
++                chan.ADPCMIndexLoop = idx;
++            }
++            continue;
++        }
++        // the plain decodes, up to the loop's data end (the first np with np>>1 >= total is 2*total itself)
++        u32 plain = np < (s32)(2 * total) ? (2 * total - pos - 1) : 0;
++        if (plain > n) plain = n;
++        while (plain)
++        {
++            t = reload + (t - 0x10000);
++            pos++;
++            n--;
++            if (!(pos & 0x1))
++            {
++                cur = fifo[rp];
++                rp = (rp + 1) & 0x1F;
++                level -= 1;
++                if (level <= 16)
++                {
++                    chan.FIFOReadPos = rp; chan.FIFOLevel = level;
++                    chan.FIFO_BufferData();
++                    rp = chan.FIFOReadPos; level = chan.FIFOLevel;
++                }
++            }
++            else
++                cur >>= 4;
++            const u32 nb = cur & 0x7;
++            const s32 diff = ADPCMDiff[idx][nb];
++            if (cur & 0x8)
++            {
++                v -= diff;
++                if (v < -0x7FFF) v = -0x7FFF;
++            }
++            else
++            {
++                v += diff;
++                if (v > 0x7FFF) v = 0x7FFF;
++            }
++            idx = ADPCMNext[idx][nb];
++            if ((u32)pos == record)
++            {
++                chan.ADPCMValLoop = v;
++                chan.ADPCMIndexLoop = idx;
++            }
++            cs = v;
++            plain--;
++        }
++        if (!n) break;
++        // past the loop's data end: the sample RunValid would take through NextSample_ADPCM's end branch
++        t = reload + (t - 0x10000);
++        pos++;
++        n--;
++        if (repeat & 1)
++        {
++            // the wrap: restore, one byte read (no decode this sample), output the restored value
++            pos = (s32)record;
++            v = chan.ADPCMValLoop;
++            idx = chan.ADPCMIndexLoop;
++            cur = fifo[rp];
++            rp = (rp + 1) & 0x1F;
++            level -= 1;
++            if (level <= 16)
++            {
++                chan.FIFOReadPos = rp; chan.FIFOLevel = level;
++                chan.FIFO_BufferData();
++                rp = chan.FIFOReadPos; level = chan.FIFOLevel;
++            }
++            cs = v;
++        }
++        else if (repeat & 2)
++        {
++            // one-shot: output 0, the enable bit cleared (the caller's FastValid = Cnt>>31 follows it), the rest
++            // of the window unconsumed
++            cs = 0;
++            chan.Cnt &= ~(1u<<31);
++            break;
++        }
++        // (repeat mode 0: Pos advances, nothing else, output stays)
++    }
++    chan.Timer = t;
++    chan.Pos = pos; chan.CurSample = (s16)cs;
++    chan.ADPCMVal = v; chan.ADPCMIndex = idx; chan.ADPCMCurByte = (u8)cur;
++    chan.FIFOReadPos = rp; chan.FIFOLevel = level;
++
++    s32 val = (s32)(s16)cs;
++    val <<= chan.VolumeShift;
++    val *= chan.Volume;
++    return val;
++}
++
+ template<u32 type>
+ [[gnu::noinline]] static s32 RunSamples(SPUChannel& chan, u32 timer)
+ {
+@@ -1150,7 +1289,8 @@ bool SPU::MixChannelsFast(u32 spucycles, s32& left, s32& right, s32& ch1, s32& c
+                 {
+                 case 0: val = RunValid<0>(chan, timer); break;
+                 case 1: val = FastSamples ? RunSamples<1>(chan, timer) : RunValid<1>(chan, timer); break;
+-                case 2: val = FastSamples ? RunSamples<2>(chan, timer) : RunValid<2>(chan, timer); break;
++                case 2: val = !FastSamples ? RunValid<2>(chan, timer)
++                          : FastADPCM ? RunSamplesADPCM(chan, timer) : RunSamples<2>(chan, timer); break;
+                 default: val = (i >= 14) ? RunValid<4>(chan, timer) : RunValid<3>(chan, timer); break;
+                 }
+                 chan.FastValid = chan.Cnt >> 31;
+diff --git a/src/SPU.h b/src/SPU.h
+index 6553b61d..6d61544d 100644
+--- a/src/SPU.h
++++ b/src/SPU.h
+@@ -272,6 +272,10 @@ public:
+     // registers and ADPCM's step from tables (RunSamples); the FIFO refills, the start, the loop and the end take
+     // the original NextSample_*. Off by default.
+     void SetFastSamples(bool enable) { FastSamples = enable; }
++    // FastADPCM (BananaDS, exact; with FastSamples): RunSamples's ADPCM takes the start, the loop and the end too
++    // (RunSamplesADPCM: the whole window with its state in registers, the FIFO refill the one call out). Off by
++    // default; either way the samples are the same, so the switch needs no sync of the channels' state.
++    void SetFastADPCM(bool enable) { FastADPCM = enable; }
+     void BufferAudio();
+ 
+     void TrimOutput();
+@@ -318,6 +322,7 @@ private:
+ 
+     bool FastMix = false;
+     bool FastSamples = false;
++    bool FastADPCM = false;
+     // FastMix's skipping: Mix number FastCount; the first Mix at which a channel's timer overflows (FastNextDue);
+     // set by any SPU register write or state change (FastDirty): the next Mix runs the channels
+     bool FastDirty = true;

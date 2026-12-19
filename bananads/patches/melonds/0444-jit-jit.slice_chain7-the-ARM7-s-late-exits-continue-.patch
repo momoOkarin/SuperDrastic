@@ -1,0 +1,217 @@
+From 70f4d51389034e8b7d6f1de4075e9e4106498c7c Mon Sep 17 00:00:00 2001
+From: BananaDS <bananads@localhost>
+Date: Sat, 19 Dec 2026 16:00:00 +0000
+Subject: [PATCH 0444] jit: jit.slice_chain7, the ARM7's late exits continue
+ the chain (default off)
+
+MELONDS_JIT_SLICECHAIN7 / jit.slice_chain7: the ARM7's exit stubs' late ways
+(Timestamp >= Target) call NDS::SliceChain7 instead of returning to the loop;
+it is RunSlicesJIT's runARM7Busy pass boundary (ARM7Target re-set to the
+ARM9's time, RunTimers(1) if due, the DMAs on CPUStop_DMA7, the halt and the
+stub's own stop rule), and when the next pass would only run the ARM7 again
+it re-sets ARM7Target and the chain goes on into the next block, as 0030
+does for the ARM9's slices. The ARM7 has no next slice to set up, so the
+step is only that bookkeeping. Exact: any other case returns 0 before
+changing anything and the stub returns to the loop, which does what it
+always did (a masked IRQ's StopExecution too: the old late way went to the
+loop there as well, so the step refuses it). jit.stats counts
+SliceChain7 calls and how many chained.
+
+Checked (aarch64 build 'jit', qemu-user, Pokemon White resume scene, 600
+frames): setting off = the baseline byte for byte (audio + main-RAM hashes);
+setting on = the same two byte for byte again. difftest runs in
+notes/perf/impl-jit.md.
+---
+ src/ARMJIT_A64/ARMJIT_Compiler.cpp | 22 +++++++++++-----
+ src/ARMJIT_A64/ARMJIT_Compiler.h   |  3 +++
+ src/ARMJIT_Stats.cpp               |  3 ++-
+ src/ARMJIT_Stats.h                 |  2 +-
+ src/NDS.cpp                        | 41 ++++++++++++++++++++++++++++++
+ src/NDS.h                          |  7 +++++
+ 6 files changed, 70 insertions(+), 8 deletions(-)
+
+diff --git a/src/ARMJIT_A64/ARMJIT_Compiler.cpp b/src/ARMJIT_A64/ARMJIT_Compiler.cpp
+index 0ccf68a8..36162a6a 100644
+--- a/src/ARMJIT_A64/ARMJIT_Compiler.cpp
++++ b/src/ARMJIT_A64/ARMJIT_Compiler.cpp
+@@ -377,6 +377,10 @@ Compiler::Compiler(melonDS::NDS& nds) : Arm64Gen::ARM64XEmitter(), NDS(nds)
+         OptDynCold = OptDynCache && !getenv("MELONDS_JIT_NODYNCOLD");
+         OptExitPC = OptExitStub && !getenv("MELONDS_JIT_NOEXITPC") && !getenv("MELONDS_JIT_NOLINK");   // (ExitCheckPC)
+         OptSelfLoop = OptExitPC && !getenv("MELONDS_JIT_NOSELFLOOP");
++        // SLICECHAIN7 (jit.slice_chain7): the ARM7's late exits ask NDS::SliceChain7 whether the next pass of
++        // RunSlicesJIT's ARM7 loop would only run it again, and go on if so (the ARM9's SliceChain's shape; the
++        // ARM7's pass boundary has no next slice, so the step only re-sets ARM7Target)
++        OptSliceChain7 = OptExitStub && getenv("MELONDS_JIT_SLICECHAIN7") && atoi(getenv("MELONDS_JIT_SLICECHAIN7"));
+         OptNTPC = OptExitPC && !getenv("MELONDS_JIT_NONTPC");   // (J4 patch 0361)
+         // SLICECHAIN (melonDS patch 0030, BananaDS's jit.slice_chain): MELONDS_JIT_SLICECHAIN=0 turns it off, and so
+         // does the old code generation
+@@ -1250,12 +1254,12 @@ void Compiler::Comp_ExitTo(bool known, u32 knownR15, bool thumbAfter, bool store
+             }
+         }
+         LinkedTo[(u32)(BlockStartRX - GetRXBase())].push_back((u32)(slotRX - GetRXBase()));
+-        if (Num == 0 && SliceChainStub && !LoopMode)
++        if ((Num == 0 ? SliceChainStub : SliceChainStub7) && !LoopMode)
+         {
+             // SLICECHAIN: the slice has ended; round the loop again when the slice loop would only keep time
+             // (nothing is in host registers here but RCPSR, RCycles and the base: callee-saved)
+             SetJumpTarget(late);
+-            BL(SliceChainStub);
++            BL(Num == 0 ? SliceChainStub : SliceChainStub7);
+             CBNZ(W0, resume);
+         }
+         else
+@@ -1331,10 +1335,12 @@ void Compiler::Gen_ExitStubs(int num)
+     // whether RunSlicesJIT would only keep time before running the ARM9's next block; if so it has done that and set
+     // the next slice's Target, and the chain goes on (W0 != 0). x4 (DynExitA's address) and x30 (ExitCheck's return
+     // to the slot) are kept round the call; guest registers are all in memory at an exit.
+-    const bool chain = num == 0 && OptExitStub && OptSliceChain;
++    // SLICECHAIN7: the ARM7's late ways ask NDS::SliceChain7 whether the next pass of RunSlicesJIT's ARM7 loop would
++    // only run it again; if so it has re-set ARM7Target and the chain goes on (W0 != 0).
++    const bool chain = num == 0 ? (OptExitStub && OptSliceChain) : (OptExitStub && OptSliceChain7);
+     auto callChain = [&]()
+     {
+-        // x0 = &NDS and x16 = SliceChain9 from two literals after the call
++        // x0 = &NDS and x16 = the chain step (SliceChain9, SliceChain7) from two literals after the call
+         STP(INDEX_PRE, X4, X30, SP, -16);
+         const bool pad = ((uintptr_t)GetRXPtr() + 16) & 7;
+         Write32(0x10000000 | ((pad ? 5 : 4) << 5) | 16);   // adr x16, <the literals below>
+@@ -1343,7 +1349,8 @@ void Compiler::Gen_ExitStubs(int num)
+         FixupBranch over = B();
+         if (pad)
+             Write32(0xD503201F);
+-        const u64 lits[2] = {(u64)(uintptr_t)&NDS, (u64)(uintptr_t)&melonDS::NDS::SliceChain9};
++        const u64 lits[2] = {(u64)(uintptr_t)&NDS,
++            (u64)(uintptr_t)(num ? (void*)&melonDS::NDS::SliceChain7 : (void*)&melonDS::NDS::SliceChain9)};
+         for (u64 v : lits)
+         {
+             Write32((u32)v);
+@@ -1447,7 +1454,10 @@ void Compiler::Gen_ExitStubs(int num)
+         if (chain)
+         {
+             // for a self loop's late way (a BL from the block: x30 is its way back)
+-            SliceChainStub = GetRXPtr();
++            if (num)
++                SliceChainStub7 = GetRXPtr();
++            else
++                SliceChainStub = GetRXPtr();
+             callChain();
+             RET();
+         }
+diff --git a/src/ARMJIT_A64/ARMJIT_Compiler.h b/src/ARMJIT_A64/ARMJIT_Compiler.h
+index f82c2661..4ea094b6 100644
+--- a/src/ARMJIT_A64/ARMJIT_Compiler.h
++++ b/src/ARMJIT_A64/ARMJIT_Compiler.h
+@@ -312,6 +312,9 @@ public:
+     bool OptSliceChain = true;    // MELONDS_JIT_SLICECHAIN=0: the ARM9's exits whose slice has ended ask
+                                   // NDS::SliceChain9 whether the slice loop would only keep time, and go on if so
+     const void* SliceChainStub = nullptr;   // (a self loop's late way BLs it: x4/x30 kept round SliceChain9's call)
++    bool OptSliceChain7 = false;  // MELONDS_JIT_SLICECHAIN7=1 (off by default): the ARM7's late ways ask
++                                  // NDS::SliceChain7 whether the ARM7's next pass would only run it again
++    const void* SliceChainStub7 = nullptr;  // (the ARM7's, round SliceChain7's call)
+     bool OptNoPrologue = true;    // NOENTRYX26 (patch 0040, the first session's 0024): no FASTENTRY prologue in the
+                                   // blocks: ARM_Dispatch sets x26, and everything else that enters a block comes from
+                                   // a block of the same CPU
+diff --git a/src/ARMJIT_Stats.cpp b/src/ARMJIT_Stats.cpp
+index 764061ea..80623219 100644
+--- a/src/ARMJIT_Stats.cpp
++++ b/src/ARMJIT_Stats.cpp
+@@ -49,7 +49,8 @@ void JitStatsFrame(NDS&)
+         pf(JS_Dispatch9), pf(JS_Dispatch7),
+         pf(JS_ExitCheck9), pf(JS_ExitCheckLoop9), ecOn9, pf(JS_ExitCheck7), pf(JS_ExitCheckLoop7), ecOn7,
+         pf(JS_DynExit9), pf(JS_DynExitLoop9), pf(JS_DynExit7), pf(JS_DynExitLoop7),
+-        pf(JS_SelfLoop9), pf(JS_SelfLoop7), pf(JS_Chain9), pf(JS_ChainOk9), pf(JS_LinkReq), pf(JS_Linked));
++        pf(JS_SelfLoop9), pf(JS_SelfLoop7), pf(JS_Chain9), pf(JS_ChainOk9), pf(JS_Chain7), pf(JS_ChainOk7),
++        pf(JS_LinkReq), pf(JS_Linked));
+     memset(JitStat, 0, sizeof(JitStat));
+     JitStatsFrames = 0;
+ }
+diff --git a/src/ARMJIT_Stats.h b/src/ARMJIT_Stats.h
+index f2c1b7c7..011d07b4 100644
+--- a/src/ARMJIT_Stats.h
++++ b/src/ARMJIT_Stats.h
+@@ -18,7 +18,7 @@ enum JitStatId
+     JS_Dispatch9, JS_Dispatch7, JS_LinkReq, JS_Linked,
+     JS_ExitCheck9, JS_ExitCheck7, JS_ExitCheckLoop9, JS_ExitCheckLoop7,
+     JS_DynExit9, JS_DynExit7, JS_DynExitLoop9, JS_DynExitLoop7,
+-    JS_SelfLoop9, JS_SelfLoop7, JS_Chain9, JS_ChainOk9,
++    JS_SelfLoop9, JS_SelfLoop7, JS_Chain9, JS_ChainOk9, JS_Chain7, JS_ChainOk7,
+     JS_Count
+ };
+ 
+diff --git a/src/NDS.cpp b/src/NDS.cpp
+index a2467790..17a53d11 100644
+--- a/src/NDS.cpp
++++ b/src/NDS.cpp
+@@ -1876,6 +1876,47 @@ u32 NDS::SliceChain9(NDS* nds) noexcept
+     }
+     return nds->SliceChainStep();
+ }
++
++// SliceChain7 (exact): the ARM7's pass boundary in runARM7Busy, for the case where it would only run the ARM7
++// again, from the ARM7's exit stubs (NDS.h). The checks are the pass's own, in the order it makes them; any other
++// case returns 0 before changing anything, and the stub then returns to the loop, which does what it always did.
++// Continuing differs from the loop only in that ARM7Target is re-set here instead of at the pass's start: the ARM7
++// runs again through the exit's link or lookup instead of ExecuteJITInline's lookup and ARM_Dispatch.
++[[gnu::always_inline]] inline u32 NDS::SliceChain7Step() noexcept
++{
++    NDS& n = *this;
++    char* const sb = PinAddress(reinterpret_cast<char*>(&n.SysTimestamp));
++    // the pass's target: the ARM9's time, which the ARM7 goes up to (the ARM9 doesn't run between its passes)
++    const u64 target = n.ARM9Timestamp >> n.ARM9ClockShift;
++    // the pass loop's own condition: while ARM7Timestamp < target
++    if (n.ARM7Timestamp >= target)
++        return 0;
++    // the pass's end runs RunTimers(1) when due (a reschedule may move ARM7Target: the loop's to redo)
++    if (n.ARM7Timestamp >= SCHED(sb, TimerNext[1]))
++        return 0;
++    // the pass would run the DMAs first, and the ARM9's stubs' rule: only the loop serves a pending IRQ
++    // (StopExecution is clear here or a masked IRQ's, and a masked one keeps going only by STOPMASK's way)
++    if (n.CPUStop & CPUStop_DMA7)
++        return 0;
++    ARM* const arm7 = PinAddress(&n.ARM7);
++    if (arm7->Halted || arm7->StopExecution)
++        return 0;
++    // the next pass: ARM7Target = target, as every pass re-sets it (a reschedule may have moved it)
++    n.ARM7Target = target;
++    return 1;
++}
++
++u32 NDS::SliceChain7(NDS* nds) noexcept
++{
++    if (__builtin_expect(JitStatsOn(), 0))
++    {
++        const u32 r = nds->SliceChain7Step();
++        JitStat[JS_Chain7]++;
++        JitStat[JS_ChainOk7] += r ? 1 : 0;
++        return r;
++    }
++    return nds->SliceChain7Step();
++}
+ #endif
+ 
+ u32 NDS::RunFrame()
+diff --git a/src/NDS.h b/src/NDS.h
+index 0cfe4eb1..509a7574 100644
+--- a/src/NDS.h
++++ b/src/NDS.h
+@@ -310,6 +310,12 @@ public: // TODO: Encapsulate the rest of these members
+     // or sleep), it does that bookkeeping and sets the next slice's ARM9Target, and the chain goes on: 1. Otherwise
+     // it changes nothing and the stub returns to the loop: 0. Only with FastLoop and FastSched (RunSlicesJIT).
+     static u32 SliceChain9(NDS* nds) noexcept;
++    // SliceChain7 (exact, BananaDS; MELONDS_JIT_SLICECHAIN7, read as the AArch64 JIT is created): the same for the
++    // ARM7's exits, which have no next slice to set up: its pass in RunSlicesJIT's runARM7Busy only re-sets
++    // ARM7Target to the ARM9's time and runs RunTimers(1) when due. When no ARM7 timer is due, no DMA7 is asked
++    // for, the CPU isn't halted and StopExecution is clear (the stub's stop way: the loop's to serve), the step
++    // sets ARM7Target and the chain goes on: 1. Otherwise it changes nothing and the stub returns to the loop: 0.
++    static u32 SliceChain7(NDS* nds) noexcept;
+     // HaltSkip (exact, BananaDS; RunSlicesJIT): while both CPUs are halted with nothing to wake them, the slice loop
+     // takes the times straight to the last slice end before the next event or timer, instead of slice by slice
+     void SetHaltSkip(bool on) noexcept { HaltSkip = on; }
+@@ -356,6 +362,7 @@ public: // TODO: Encapsulate the rest of these members
+     bool SwapCodeRegionTrio(u32 num, u32 instrAddr) noexcept;
+     u64 HaltSkipped = 0; // (how many times it did)
+     u32 SliceChainStep() noexcept;
++    u32 SliceChain7Step() noexcept;
+     // FastDMA (BananaDS, DMA.h): main RAM -> GX FIFO / main RAM transfers without the bus dispatch; exact
+     void SetFastDMA(bool on) noexcept { for (DMA& d : DMAs) d.FastDMA = on; }
+ 

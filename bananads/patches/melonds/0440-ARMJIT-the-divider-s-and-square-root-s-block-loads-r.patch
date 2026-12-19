@@ -1,0 +1,79 @@
+From 9800847c9bf6e10f5e96c75c8495aa32c5300e62 Mon Sep 17 00:00:00 2001
+From: BananaDS <bananads@localhost>
+Date: Sat, 19 Dec 2026 16:00:00 +0000
+Subject: [PATCH 0440] ARMJIT: the divider's and square root's block loads
+ read their fields in one pass (jit.divread, draft: no issue number yet)
+
+---
+ src/ARMJIT.cpp | 13 +++++++++++++
+ src/NDS.h      | 33 +++++++++++++++++++++++++++++++++
+ 2 files changed, 46 insertions(+)
+
+diff --git a/src/ARMJIT.cpp b/src/ARMJIT.cpp
+index 2ed9eb6f..9906bdac 100644
+--- a/src/ARMJIT.cpp
++++ b/src/ARMJIT.cpp
+@@ -730,6 +730,19 @@ template <bool Write, int ConsoleType>
+             return;
+         }
+     }
++    if (ConsoleType == 0 && !Write && (flags & slow_MemIO) && num)
++    {
++        // jit.divread (the read counterpart of jit.divblock): a block whose words all fall on the divider's or the
++        // square root's 32-bit-readable registers: the same reads as the per-word loop below (IOFastRead9's cases,
++        // which are ARM9IORead32's), in the same order, at the same point (nothing runs between the words), in one
++        // pass. Words without a 32-bit read (0x04000284-28C) keep the old path, which reads them as unknown.
++        const u32 last = addr + (num - 1) * 4;
++        if (cpu->NDS.DivSqrtReadBlock && addr >= 0x04000290 && last <= 0x040002BC)
++        {
++            if (cpu->NDS.ReadDivSqrtBlock(addr, data, num))
++                return;
++        }
++    }
+     if (ConsoleType == 0 && (IOFastRoutes | (MemFastParts & 3)))
+     {
+         // the same per word as SlowWrite9/SlowRead9 (the TCMs first), with the direct routes
+diff --git a/src/NDS.h b/src/NDS.h
+index ad664369..ac8e83d1 100644
+--- a/src/NDS.h
++++ b/src/NDS.h
+@@ -716,6 +716,39 @@ public: // TODO: Encapsulate the rest of these members
+     // StartSqrt at the end instead of one per word (each cancels the event and schedules it again at the same time:
+     // nothing runs between the words, so only the last one's is left). Returns false for any other block
+     bool DivSqrtBlock = true;
++    // jit.divread (BananaDS, this round): the read counterpart: the JIT's block loads whose words all fall on the
++    // divider's or the square root's 32-bit-readable registers (0x04000290-2AF, 0x040002B0-2BF) load their fields
++    // in one pass (ARM9IORead32's cases per word, in the same order, nothing running in between). Off by default.
++    bool DivSqrtReadBlock = false;
++    // and its half: the block's words read as ARM9IORead32's cases for them (the same values, in its order);
++    // false for any other block
++    bool ReadDivSqrtBlock(u32 addr, u64* data, u32 num) noexcept
++    {
++        if (!num) return false;
++        const u32 last = addr + (num - 1) * 4;
++        if (addr >= 0x04000290 && last <= 0x040002AC)
++        {
++            const u32 first = (addr - 0x04000290) >> 2;
++            for (u32 i = 0; i < num; i++)
++            {
++                const u32 r = first + i;
++                data[i] = (r < 2) ? DivNumerator[r]
++                        : (r < 4) ? DivDenominator[r - 2]
++                        : (r < 6) ? DivQuotient[r - 4]
++                                  : DivRemainder[r - 6];
++            }
++            return true;
++        }
++        if (addr >= 0x040002B0 && last <= 0x040002BC)
++        {
++            const u32 fields[4] = { SqrtCnt, SqrtRes, SqrtVal[0], SqrtVal[1] };
++            const u32 first = (addr - 0x040002B0) >> 2;
++            for (u32 i = 0; i < num; i++)
++                data[i] = fields[first + i];
++            return true;
++        }
++        return false;
++    }
+     bool WriteDivSqrtBlock(u32 addr, const u64* data, u32 num) noexcept
+     {
+         const u32 last = addr + (num - 1) * 4;
