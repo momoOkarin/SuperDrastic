@@ -2033,16 +2033,21 @@ int run_kms(Emu& emu, const Config& cfg) {
         dp.close();
         return 1;
     }
-    // kms.ff_draw (refresh|half|every): which frames fast-forward draws (src/ffdraw.h): only the frame about to be
-    // shown, at most one a refresh (the default), one every two refreshes, or every frame as before. It needs the
-    // Banana 2D engine (and Gengis for the 3D); with another renderer every frame is drawn
-    const FfDraw ff_draw_mode = ff_draw_of(cfg.str("kms.ff_draw", "refresh"));
-    const long long ff_draw_us = ff_draw_every_us(ff_draw_mode, dp.period_us);
+    // kms.ff_draw (refresh|half|every|<N>): which frames fast-forward draws (src/ffdraw.h): only the frame about to be
+    // shown, at most one a refresh (the default), one every two refreshes, one every N of them, or every frame as
+    // before. It needs the Banana 2D engine (and Gengis for the 3D); with another renderer every frame is drawn
+    const std::string ff_draw_text = cfg.str("kms.ff_draw", "refresh");
+    const double ff_draw_n = ff_draw_refreshes(ff_draw_text);
+    const FfDraw ff_draw_mode = ff_draw_of(ff_draw_text);
+    const long long ff_draw_us = ff_draw_every_us(ff_draw_mode, dp.period_us, ff_draw_n);
     const bool ff_draw_can = ff_draw_mode != FfDraw::Every && emu.set_draw_frame(true);
     const bool ff_lazy_3d = ff_draw_can && emu.set_lazy_3d(false);
     if (ff_draw_can) {
         Log(LogLevel::Info, "[kms] ff_draw: fast-forward draws %s%s\n",
-            ff_draw_mode == FfDraw::Half ? "one frame every two refreshes" : "one frame a refresh",
+            ff_draw_mode == FfDraw::Half
+                ? (ff_draw_n > 0 ? "one frame every " + std::to_string((long)ff_draw_n) + " refreshes"
+                                : std::string("one frame every two refreshes"))
+                : std::string("one frame a refresh"),
             ff_lazy_3d ? "" : " (the 3D picture of every frame is still drawn: not Gengis)");
     } else if (ff_draw_mode != FfDraw::Every)
         Log(LogLevel::Info, "[kms] ff_draw: not with this renderer: every frame is drawn\n");

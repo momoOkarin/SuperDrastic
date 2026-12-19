@@ -1,6 +1,6 @@
 // Which frames fast-forward draws (src/ffdraw.h, kms.ff_draw): every frame at normal speed and with "every"; one a
-// refresh (or every two) while fast-forwarding, whatever the frames' own length; always the first frame, a forced
-// one and one a display capture reads.
+// refresh (or every two, or every N) while fast-forwarding, whatever the frames' own length; always the first frame, a
+// forced one and one a display capture reads.
 #include <cstdio>
 #include <string>
 
@@ -19,8 +19,9 @@ static int fails = 0;
 
 // The frames a run draws: one every `frame_us`, starting a second into the run (the clock is never 0 there, as
 // "no frame drawn yet" is 0), `frames` of them.
-static int drawn(FfDraw mode, bool ff, long long frame_us, int frames, double period_us = 16666.7, bool capture = false) {
-    const long long every = ff_draw_every_us(mode, period_us);
+static int drawn(FfDraw mode, bool ff, long long frame_us, int frames, double period_us = 16666.7, bool capture = false,
+                double refreshes = 0) {
+    const long long every = ff_draw_every_us(mode, period_us, refreshes);
     const long long t0 = 1000000;
     long long last = 0;
     int n = 0;
@@ -41,11 +42,23 @@ int main() {
     CHECK(ff_draw_of("refresh") == FfDraw::Refresh);
     CHECK(ff_draw_of("") == FfDraw::Refresh);
     CHECK(ff_draw_of("1") == FfDraw::Refresh);
+    // ...or a number of refreshes: 1 is a refresh, anything more draws as "half" does, at its own interval
+    CHECK(ff_draw_refreshes("3") == 3);
+    CHECK(ff_draw_refreshes("2.5") == 2.5);
+    CHECK(ff_draw_refreshes("half") == 0);
+    CHECK(ff_draw_refreshes("0") == 0);
+    CHECK(ff_draw_refreshes("3x") == 0);
+    CHECK(ff_draw_of("2") == FfDraw::Half);
+    CHECK(ff_draw_of("3") == FfDraw::Half);
+    CHECK(ff_draw_of("0") == FfDraw::Refresh);
 
     // how long after a drawn frame the next one may be drawn
     CHECK(ff_draw_every_us(FfDraw::Every, 16666.7) == 0);
     CHECK(ff_draw_every_us(FfDraw::Refresh, 16666.7) == 15000);
     CHECK(ff_draw_every_us(FfDraw::Half, 16666.7) == 30000);
+    CHECK(ff_draw_every_us(FfDraw::Half, 16666.7, 3) == 45000);
+    CHECK(ff_draw_every_us(FfDraw::Half, 16666.7, 2) == 30000);
+    CHECK(ff_draw_every_us(FfDraw::Refresh, 16666.7, 1) == 15000);
 
     // normal speed: every frame, whatever the setting
     for (FfDraw m : {FfDraw::Every, FfDraw::Refresh, FfDraw::Half}) {
@@ -69,6 +82,10 @@ int main() {
     // "half": one every two refreshes (30 a second: 1 in 6 at 3x, 1 in 4 at 2x)
     CHECK(drawn(FfDraw::Half, true, 5555, 60) == 10);
     CHECK(drawn(FfDraw::Half, true, 8333, 60) == 15);
+
+    // one every three refreshes (20 a second: 1 in 9 at 3x, 1 in 6 at 2x)
+    CHECK(drawn(FfDraw::Half, true, 5555, 60, 16666.7, false, 3) == 7);
+    CHECK(drawn(FfDraw::Half, true, 8333, 60, 16666.7, false, 3) == 10);
 
     // a run barely faster than real time draws every frame (15.1 ms a frame is over the threshold)
     CHECK(drawn(FfDraw::Refresh, true, 15100, 60) == 60);
