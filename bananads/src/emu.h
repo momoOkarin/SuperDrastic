@@ -86,6 +86,9 @@ public:
     // renderer can't (melonDS's own 2D renderer draws every frame). Between frames, emulator's thread
     bool set_draw_frame(bool on);
     bool set_lazy_3d(bool on);
+    // the frontend fast-forwards from the next frame on (render.gengis_ff_help: the emulator's thread waits for a Gengis
+    // bin instead of drawing one). Between frames, emulator's thread; false: no Gengis
+    bool set_fast_forward(bool on);
     // kms.ff_render=idle (fast-forward with kms.ff_draw): set_lazy_idle(true) and a frame that draws nothing waits for
     // nothing at its end; the frontend then draws a frame only while render_idle() (the 2D thread has nothing left:
     // its first line would ask for the 3D rows during its own frame, as it must), and waits with wait_render()

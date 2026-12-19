@@ -2509,6 +2509,7 @@ int run_kms(Emu& emu, const Config& cfg) {
                 pace.set_speed(ff ? ff : 1);  // (Max: 99 times as often, i.e. no wait at all in practice)
                 if (ff_lazy_3d) emu.set_lazy_3d(ff != 0 || autoskip);  // (kms.ff_draw: 3D frames start when a line asks for them)
                 if (ff_idle) emu.set_lazy_idle(ff != 0 || autoskip);   // (kms.ff_render=idle: a frame that draws nothing waits for nothing)
+                emu.set_fast_forward(ff != 0);   // (render.gengis_ff_help: the emulator's thread waits for its bins while fast-forwarding)
 #ifdef BANANADS_ALSA
                 // (muted first when fast-forward starts: the sound thread never sees the speed on before the mute)
                 if (ff) {

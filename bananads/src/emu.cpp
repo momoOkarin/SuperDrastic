@@ -1214,6 +1214,10 @@ bool Emu::load_rom(const std::string& path) {
         const int threads = (int)cfg_.num("render.gengis_threads", 3);
         const bool defer = cfg_.flag("render.gengis_defer", false);
         GengisRenderer3D::Help = (int)cfg_.num("render.gengis_help", 1);
+        // render.gengis_ff_help (default 0): while the frontend fast-forwards, the emulator's thread waits for a bin it
+        // needs instead of drawing one itself (gengis_renderer.h: measured on the handheld, 8-27% more frames in the
+        // capture games' fast-forward, nothing lost elsewhere)
+        GengisRenderer3D::FfHelp = (int)cfg_.num("render.gengis_ff_help", 0);
         GengisRenderer3D::Nice = (int)cfg_.num("sched.gengis_nice", 0);
         GengisRenderer3D::WakeN = (int)cfg_.num("render.gengis_wake", 1);
         {
@@ -1588,6 +1592,16 @@ bool Emu::set_lazy_3d(bool on) {
 #if defined(BANANADS_2D) && defined(BANANADS_GENGIS)
     if (!banana_ || !gengis_) return false;
     GengisRenderer3D::LazyStart = on;
+    return true;
+#else
+    (void)on;
+    return false;
+#endif
+}
+
+bool Emu::set_fast_forward(bool on) {
+#ifdef BANANADS_GENGIS
+    GengisRenderer3D::FastForward = on;
     return true;
 #else
     (void)on;

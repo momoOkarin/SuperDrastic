@@ -46,6 +46,15 @@ public:
     // 1 (the default) only once a render thread has converted the frame (its polygons and textures, the long part,
     // kept off the emulator's thread), 0 never (it waits); with no render threads it always does
     static int Help;
+    // render.gengis_ff_help: the same while the frontend fast-forwards (Emu::set_fast_forward, between frames). 0 (the
+    // default): the emulator's thread waits; 1: as render.gengis_help says. Measured on the RG DS Plus in fast-forward,
+    // where the emulator's thread goes from one frame to the next with nothing to spare: with the helping it was busy
+    // 33% more of its time for fewer frames (Zelda: Phantom Hourglass's and Metroid Prime Hunters's capture scenes:
+    // 53-64 and 121-123 emulated frames a second with it, 68-70 and 135 without; Pokémon White, where it has no bin to
+    // wait for, the same), while at normal speed the helping is worth 14-18%. The same pictures: which thread draws a
+    // bin doesn't change them
+    static int FfHelp;
+    static bool FastForward;
     static int Reuse;  // render.gengis_reuse: a bin with the last rendered frame's inputs is copied (BinKeys); 2: rendered
                        // and compared with the copy (a check: [gengis] lines and the stats' "checked bad")
     static int Trim;  // render.gengis_trim: opaque polygons skip the bins' context lines when edge marking is off

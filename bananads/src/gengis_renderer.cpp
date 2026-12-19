@@ -476,6 +476,8 @@ void GengisRenderer3D::BinKeys() {
 // ---- the bins and the threads ----
 
 int GengisRenderer3D::Help = 1;
+int GengisRenderer3D::FfHelp = 0;
+bool GengisRenderer3D::FastForward = false;
 int GengisRenderer3D::Nice = 0;
 std::vector<int> GengisRenderer3D::AbModes;
 std::vector<int> GengisRenderer3D::OptAb;
@@ -659,9 +661,11 @@ void GengisRenderer3D::MarkLate() {
 void GengisRenderer3D::WaitBin(unsigned bin) {
     if (Done[bin].load(std::memory_order_acquire) != Frame.gen) MarkLate();
     while (Done[bin].load(std::memory_order_acquire) != Frame.gen) {
-        // the emulator's thread renders a bin itself rather than wait (render.gengis_help)
-        const bool help = Threads.empty() || Help == 2 || (Help == 1 && Converted.load(std::memory_order_acquire) == 2);
-        if (help && RenderOne(true)) continue;
+        // the emulator's thread renders a bin itself rather than wait (render.gengis_help; render.gengis_ff_help while
+        // the frontend fast-forwards)
+        const int help = FastForward && FfHelp != 1 ? FfHelp : Help;
+        const bool can = Threads.empty() || help == 2 || (help == 1 && Converted.load(std::memory_order_acquire) == 2);
+        if (can && RenderOne(true)) continue;
         std::unique_lock<std::mutex> l(M);
         BinDone.wait_for(l, std::chrono::milliseconds(1),
                          [&] { return Done[bin].load(std::memory_order_acquire) == Frame.gen; });
