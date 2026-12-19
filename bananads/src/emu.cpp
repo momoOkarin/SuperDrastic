@@ -904,10 +904,11 @@ bool Emu::load_rom(const std::string& path) {
     }
 
     // jit.flagstub=on|off: off sets MELONDS_JIT_NOFLAGSTUB=1, on unsets it (melonDS patch 0042: an exit's stub puts the
-    // pending guest flags in RCPSR instead of three instructions in every block). Default off: no check sees a
-    // mistake in ExitCheckPCF's flags (the test ROMs nor Mario Kart DS's race start, docs/PERF.md)
+    // pending guest flags in RCPSR instead of three instructions in every block). Default on since 2026-12-19: the
+    // stub runs FlushFlags' three instructions and goes on into ExitCheck with the CPSR store; the sabotage checks
+    // caught ExitCheckF's flags but not ExitCheckPCF's (docs/PERF.md). `off` is the old code, byte for byte
     {
-        const std::string v = cfg_.str("jit.flagstub", "off");
+        const std::string v = cfg_.str("jit.flagstub", "on");
         if (v == "on") unsetenv("MELONDS_JIT_NOFLAGSTUB");
         else if (v == "off") setenv("MELONDS_JIT_NOFLAGSTUB", "1", 1);
     }

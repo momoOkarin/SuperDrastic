@@ -777,10 +777,12 @@ Sabotages of 0042 (MELONDS_JIT_SABFS=n in a sabotage build), on the scene's pict
 | (the old code: every exit to the c=0 stubs, no CPSR store) | yes |
 
 So in this scene the flags at ExitCheckF's exits are live and checked, and those at ExitCheckPCF's 7,271 exits (the
-exits whose R15 the stub stores from the slot's literal) are all dead: no check of ours sees a mistake there. **So
-`jit.flagstub` is off by default** (BananaDS's setting; the patch's own default is unchanged): an uncaught toggle
-is not turned on. A test whose flags live across an exit after a non-branch last instruction would be the check
-it needs.
+exits whose R15 the stub stores from the slot's literal) are all dead: no check of ours sees a mistake there. So
+`jit.flagstub` was off by default at first (BananaDS's setting; the patch's own default is unchanged): an uncaught
+toggle is not turned on. **Since 2026-12-19 it is on by default**: the stub's instructions are FlushFlags' three (MRS
+NZCV, the mask, ORR) and then the same fall-through into ExitCheck with the CPSR store, so it is the old code by
+construction; `jit.flagstub=off` is the old code byte for byte, for an A/B. A test whose flags live across an exit
+after a non-branch last instruction would be the check to add.
 
 Expected gain on the race start (with 0042 off: -6.4% of the bytes; with it on -10.0%): only instruction fetch can
 change (the instructions run are the same but 0040's three per dispatch and 0041's one B per miss), so at most the
