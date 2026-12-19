@@ -1808,6 +1808,7 @@ int run_kms(Emu& emu, const Config& cfg) {
                 alsa_mute(snd, ff && ff_mute);  // kms.ff_mute (on): no chopped sound while fast-forwarding
 #endif
                 Log(LogLevel::Info, "[kms] fast-forward %s\n", ff ? (ff == 99 ? "max" : ff == 2 ? "2x" : "3x") : "off");
+                emu.gpu3d_ff(ff != 0);  // render.gpu3d: the 3D rows stay the last drawn frame's while FF runs
             }
             if (!script.empty() && emu_frames <= script_end) {
                 uint32_t keys = 0;

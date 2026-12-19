@@ -35,6 +35,8 @@ using namespace melonDS;
 namespace bananads {
 
 int GpuRenderer3D::Stats = 0;
+int GpuRenderer3D::Sort = 1;
+int GpuRenderer3D::FastForward = 0;
 int GpuRenderer3D::ReadMode = 1;
 int GpuRenderer3D::Finish = 0;
 int GpuRenderer3D::Clear = 1;
@@ -255,11 +257,21 @@ void GpuRenderer3D::Thread() {
     unsigned seen = 0;
     for (;;) {
         unsigned gen;
+        bool skip = false;
         {
             std::unique_lock<std::mutex> l(M);
             Cv.wait(l, [&] { return Quit || Job != seen; });
             if (Quit) break;
             gen = seen = Job;
+            skip = JobSkip;
+        }
+        if (skip) {
+            // a fast-forward frame: nothing to draw (the rows keep the last drawn frame's picture); release
+            // them so the 2D engine's WaitRows returns for this gen at once
+            for (auto& d : Done) d.store(gen, std::memory_order_release);
+            Finished.store(gen, std::memory_order_release);
+            DoneCv.notify_all();
+            continue;
         }
         const uint64_t t0 = NowNs();
         const GLuint tex = Be->GlRender();
@@ -350,6 +362,17 @@ void GpuRenderer3D::Reset() {
 void GpuRenderer3D::FinishRendering() { WaitIdle(); }
 
 void GpuRenderer3D::RenderFrame() {
+    if (FastForward) {
+        // fast-forward (kms.ff_render=idle's GPU renderer equivalent): emulation is CPU-bound and must not
+        // wait ~35 ms of GPU; the 3D rows stay the last drawn frame's and this frame's gen is released at once
+        {
+            std::lock_guard<std::mutex> l(M);
+            JobSkip = true;
+            Job = ++Gen;
+        }
+        Cv.notify_one();
+        return;
+    }
     const uint64_t t0 = NowNs();
     WaitIdle();  // one frame in flight: its inputs and read-back are done before the next Prepare
     const uint64_t t1 = NowNs();
@@ -359,6 +382,7 @@ void GpuRenderer3D::RenderFrame() {
     Target = Out;
     {
         std::lock_guard<std::mutex> l(M);
+        JobSkip = false;
         Job = ++Gen;
     }
     Cv.notify_one();

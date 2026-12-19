@@ -1153,6 +1153,7 @@ bool Emu::load_rom(const std::string& path) {
             GpuRenderer3D::Finish = (int)cfg_.num("render.gpu3d_finish", 0);
             GpuRenderer3D::Clear = cfg_.flag("render.gpu3d_clear", true) ? 1 : 0;
             GpuRenderer3D::MesaDebug = cfg_.str("render.gpu3d_mesa_debug", "");
+            GpuRenderer3D::Sort = (int)cfg_.num("render.gpu3d_sort", 1);
             auto be = g3 == "gl" ? MakeGl3DBackend(nds_->GPU.GPU3D) : MakeCompute3DBackend(nds_->GPU.GPU3D);
             std::unique_ptr<GpuRenderer3D> r;
             if (be) {
@@ -1160,6 +1161,7 @@ bool Emu::load_rom(const std::string& path) {
                 if (!r->Ok()) r.reset();
             }
             if (r) {
+                gpu3d_r_ = r.get();
                 nds_->SetRenderer(std::make_unique<GpuBananaRenderer>(*nds_, std::move(r), scale));
                 scale_ = scale;
                 gpu3d_ = true;
@@ -1257,6 +1259,15 @@ void Emu::setup_slice() {
     nds_->SetSlice((s32)slice, (s32)idle, (u32)hold);
     if (slice != 64 || idle != slice)
         Log(LogLevel::Info, "[emu] scheduler slice %ld, %ld while %ld cycles away from IPC\n", slice, idle, hold);
+}
+
+// fast-forward with render.gpu3d (gpu3d_host.h): the frontend calls this when FF turns on or off
+void Emu::gpu3d_ff(bool on) {
+#ifdef BANANADS_GENGIS
+    if (gpu3d_r_) GpuRenderer3D::FastForward = on ? 1 : 0;
+#else
+    (void)on;
+#endif
 }
 
 void Emu::run_frame() {

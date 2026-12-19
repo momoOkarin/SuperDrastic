@@ -24,6 +24,7 @@ namespace bananads {
 // with log.time: "[start] <what>" in the log, the start of a game timed step by step (platform.cpp)
 void start_mark(const char* what);
 bool rom_unmap(uint8_t* rom);  // a ROM Emu::load_rom mapped: unmapped, true (melonDS's Platform::ROMRelease)
+class GpuRenderer3D;  // gpu3d_host.h, included by emu.cpp alone
 }
 
 namespace bananads {
@@ -66,6 +67,8 @@ public:
     const uint32_t* bottom() const;
     int scale() const { return scale_; }
     bool gpu3d() const { return gpu3d_; }  // render.gpu3d: the 3D layer is drawn by the GPU (gpu3d_host.h)  // render.scale: 1, or 2 with Gengis Engine and the Banana 2D engine
+    // fast-forward with render.gpu3d: the GPU 3D renderer releases its rows without drawing (frontend_kms sets it)
+    void gpu3d_ff(bool on);
     // The next frames drawn straight into these instead (frontend=kms: the scanout buffers), a screen at scale() each
     // with rows packed, only ever written; top() and bottom() then return them once the frame is finished. Set
     // between frames. False when the renderer can't (only the Banana 2D engine's can); null, null: back to its own.
@@ -166,6 +169,7 @@ private:
     bool local_ = false;
     int scale_ = 1;
     bool gpu3d_ = false;
+    GpuRenderer3D* gpu3d_r_ = nullptr;  // bananads::GpuRenderer3D when render.gpu3d started (gpu3d_ff)
     melonDS::BananaRenderer* banana_ = nullptr;  // the renderer, when it's the Banana 2D engine's
     std::unique_ptr<uint8_t[]> save_copy_;
     uint32_t save_len_ = 0;
