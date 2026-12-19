@@ -2129,12 +2129,22 @@ void BananaRenderer::WaitFence(u32 fence) const
     WaitForWorker([&] { return (s32)(TailP->load(std::memory_order_acquire) - fence) >= 0; });
 }
 
+void BananaRenderer::WaitRender()
+{
+    if (!Thread2D) return;
+    FlushPending();
+    if (LocalHead != Kicked) Kick();
+    WaitFence(LocalHead);
+}
+
 // the next frame's 3D: Gengis draws it into the rows the frame before last showed (render.3d_share), which that
 // frame's jobs may still read with render.2d_lazy
 void BananaRenderer::Start3DRendering()
 {
     FlushPending();
-    if (LazyFrames)
+    // (kms.ff_render=idle: not waited for here. In fast-forward Gengis starts nothing at this line: the frame's 3D is
+    // started by its first row's request, and the frontend lets a frame be drawn only once the 2D thread is idle)
+    if (LazyFrames && !LazyIdle)
         WaitFence(FenceCur);
     SoftRenderer::Start3DRendering();
 }
@@ -2158,7 +2168,13 @@ void BananaRenderer::SwapBuffers()
             Kick();
         FencePrev = FenceCur;
         FenceCur = LocalHead;
-        WaitFence(FencePrev);
+        if (DrawFrame) IdleFence = LocalHead;
+        // (kms.ff_render=idle: a frame that drew nothing waits for nothing. The drawn frame before it may still be
+        // being drawn then: the frontend draws the next frame only once the 2D thread has finished it. It still hands
+        // over its sprite-line job for the next drawn frame's first line, so this is asked of DrawFrame, not of the
+        // fences differing. A frame that is drawn waits here for the frame before, as before)
+        if (!(LazyIdle && !DrawFrame))
+            WaitFence(FencePrev);
     }
     else
     {

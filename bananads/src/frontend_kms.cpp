@@ -2046,6 +2046,19 @@ int run_kms(Emu& emu, const Config& cfg) {
             ff_lazy_3d ? "" : " (the 3D picture of every frame is still drawn: not Gengis)");
     } else if (ff_draw_mode != FfDraw::Every)
         Log(LogLevel::Info, "[kms] ff_draw: not with this renderer: every frame is drawn\n");
+    // kms.ff_render (fast-forward with kms.ff_draw): `wait`, as before: every frame's end waits for the drawing of
+    // the frame before, so the emulator never runs more than a frame ahead of the render threads, and at 4x, where
+    // the drawn frame before is still being rasterized then, the emulator's thread sits out every frame in between.
+    // `idle` (the default): a frame fast-forward would draw is drawn only while the 2D thread has nothing left to
+    // draw (Emu::render_idle; the frontend draws the next one as soon as it has), and a frame that isn't drawn
+    // waits for nothing, so the emulator's thread runs at its own pace and the render threads follow it: fewer
+    // frames shown (one each time the 3D of the last is done), as many emulated as the emulator can run. A frame
+    // that has to be drawn whatever (a savestate's, the menu's, a display capture's) waits for the frames before it
+    // (Emu::wait_render), so its first line still asks for its own 3D rows during its own frame
+    const bool ff_idle = ff_draw_can && cfg.str("kms.ff_render", "idle") == "idle";
+    if (ff_draw_can)
+        Log(LogLevel::Info, "[kms] ff_render: %s\n", ff_idle ? "a frame is drawn while the 2D thread is idle; the others wait for nothing" :
+                                                              "every frame's end waits for the frame before's drawing");
     if (lowlat) {
         dp.lowlat = true;
         if (long m = cfg.num("kms.lowlat_margin_us", 0); m > 0) dp.margin_us = dp.margin_base = (double)m;
@@ -2313,6 +2326,36 @@ int run_kms(Emu& emu, const Config& cfg) {
         if (pace_display) emu.set_audio_rate(48000.0 * dp.period_us * 1000.0 / 16715180.0);
         Pacer pace(feed, period);
         int touched = -1, ff = 0;
+        // kms.frame_times=N: a log line every N frames with where a frame's wall time went (ms, mean and max), drawn and
+        // undrawn frames apart: before run_frame, run_frame itself, after it (the fence, the publish) and the pacer's wait
+        const long ft_every = cfg.num("kms.frame_times", 0);
+        double ft_sum[2][4] = {};
+        long ft_n[2] = {};
+        long long ft_max[2][4] = {};
+        long ft_t0 = 0, ft_t1 = 0, ft_t2 = 0, ft_t3 = 0, ft_t4 = 0;
+        auto ft_note = [&](int kind) {
+            if (!ft_every || !ft_t0) return;
+            const long long t[4] = {ft_t1 - ft_t0, ft_t2 - ft_t1, ft_t3 - ft_t2, ft_t4 - ft_t3};
+            for (int i = 0; i < 4; i++) {
+                ft_sum[kind][i] += (double)t[i] / 1000.0;
+                ft_max[kind][i] = std::max(ft_max[kind][i], t[i]);
+            }
+            ft_n[kind]++;
+            ft_t0 = 0;
+        };
+        auto ft_line = [&] {
+            for (int k = 0; k < 2; k++)
+                if (ft_n[k]) {
+                    auto m = [&](int i) { return ft_sum[k][i] / ft_n[k]; };
+                    auto x = [&](int i) { return (double)ft_max[k][i] / 1000.0; };
+                    Log(LogLevel::Info, "[kms] frame times (%s frames, %ld): before run_frame %.2f (max %.1f), run_frame %.2f (max %.1f), "
+                                      "after %.2f (max %.1f), the pacer %.2f (max %.1f) ms\n",
+                        k ? "undrawn" : "drawn", ft_n[k], m(0), x(0), m(1), x(1), m(2), x(2), m(3), x(3));
+                }
+            memset(ft_sum, 0, sizeof ft_sum);
+            memset(ft_max, 0, sizeof ft_max);
+            ft_n[0] = ft_n[1] = 0;
+        };
         long long ff_last_draw = 0;  // kms.ff_draw: when the last frame was drawn (0: none yet)
         bool ff_force = false;       // ...and that the next one must be drawn (a savestate, a format change, the menu)
         long long ff_frame_us = 0;  // kms.ff_sound: the last frame's start while fast-forwarding
@@ -2326,6 +2369,19 @@ int run_kms(Emu& emu, const Config& cfg) {
         // kms.ff_sound (on): fast-forward plays the game's sound, sped up at its own pitch. kms.ff_mute (old, off)
         // still silences it where a bananads.conf sets it
         const bool ff_mute = cfg.flag("kms.ff_mute", !cfg.flag("kms.ff_sound", true));
+        // kms.ff_auto (a measurement aid, for a run started from a script): "<on>" or "<on>:<off>", emulated frames
+        // from the start: fast-forward turns itself on, at kms.ff_speed's speed, when the emulator's thread reaches
+        // the first frame, and off at the second, as R2 or F + X would. Unset (the default): nothing
+        long ff_auto_on = -1, ff_auto_off = -1;
+        {
+            const std::string a = cfg.str("kms.ff_auto", "");
+            if (!a.empty()) {
+                ff_auto_on = atol(a.c_str());
+                if (const size_t c = a.find(':'); c != std::string::npos) ff_auto_off = atol(a.c_str() + c + 1);
+                Log(LogLevel::Info, "[kms] ff_auto: fast-forward on at frame %ld%s%ld\n", ff_auto_on,
+                    ff_auto_off >= 0 ? ", off at " : ", staying on", ff_auto_off);
+            }
+        }
         // kms.lowlat: the deadline the next frame aims at (0: none yet), and kms.lowlat_pad_us on top of the frames'
         // measured times (decaying maxima, Display::emu_us and pres_us)
         long long aim = 0;
@@ -2351,6 +2407,7 @@ int run_kms(Emu& emu, const Config& cfg) {
         bool grid_now = false;   // kms.grid_cpu: the 2D engine draws the grid into the frames
         bool asked16 = false, on16 = false;   // kms.rgb565: asked of the 2D engine, and in effect
         while (run.load(std::memory_order_relaxed) && !g_quit && !emu.stopped()) {
+            ft_t0 = ft_every ? now_us() : 0;  // (kms.frame_times)
             if (pause_req.load(std::memory_order_acquire)) {  // the menu: at a frame's end, until it closes
                 std::unique_lock<std::mutex> l(pm);
                 paused = true;
@@ -2383,11 +2440,20 @@ int run_kms(Emu& emu, const Config& cfg) {
                     bmenu_popup("Couldn't load", l2, 2500);
                 }
             }
+            if (ff_auto_on >= 0 && emu_frames >= ff_auto_on) {  // (kms.ff_auto: as the hotkey would)
+                ff_auto_on = -1;
+                g_ff = g_opts.ff_speed;
+            }
+            if (ff_auto_off >= 0 && emu_frames >= ff_auto_off) {
+                ff_auto_off = -1;
+                g_ff = 0;
+            }
             if (const int f = g_ff.load(std::memory_order_relaxed); f != ff) {
                 ff = f;
                 ff_frame_us = 0, ff_ema = 0.0;
                 pace.set_speed(ff ? ff : 1);  // (Max: 99 times as often, i.e. no wait at all in practice)
                 if (ff_lazy_3d) emu.set_lazy_3d(ff != 0);  // (kms.ff_draw: 3D frames start when a line asks for them)
+                if (ff_idle) emu.set_lazy_idle(ff != 0);   // (kms.ff_render=idle: a frame that draws nothing waits for nothing)
 #ifdef BANANADS_ALSA
                 // (muted first when fast-forward starts: the sound thread never sees the speed on before the mute)
                 if (ff) {
@@ -2466,20 +2532,33 @@ int run_kms(Emu& emu, const Config& cfg) {
             // kms.ff_draw: fast-forward draws only the frame that is about to be shown (src/ffdraw.h). A frame is
             // always drawn when something reads its picture back: the first one, a savestate, the menu, a format
             // change, and while the game has a display capture running or armed
-            const bool draw = !ff_draw_can || ff_draw_frame(ff_draw_mode, ff != 0, t_start, ff_last_draw, ff_draw_us,
-                                                          ff_force, emu.capture_pending());
+            bool draw = !ff_draw_can || ff_draw_frame(ff_draw_mode, ff != 0, t_start, ff_last_draw, ff_draw_us,
+                                                     ff_force, emu.capture_pending());
+            if (draw && ff && ff_idle) {
+                // (kms.ff_render=idle: drawn while the 2D thread has nothing left, else emulated without drawing below;
+                // a frame that has to be drawn whatever waits for the frames before it, as every frame's end used to)
+                if (ff_force || emu.capture_pending())
+                    emu.wait_render();
+                else
+                    draw = emu.render_idle();
+            }
             if (!draw) {
                 // emulated with its 2D lines and its 3D picture left alone, and nothing published: the panels keep
                 // the last drawn frame until the next one. The sound, the saves, the achievements and the
                 // companion see the frame as they always do
                 emu.set_draw_frame(false);
                 emu_frames++;
+                ft_t1 = ft_every ? now_us() : 0;
                 emu.run_frame();
+                ft_t2 = ft_every ? now_us() : 0;
                 emu.set_draw_frame(true);
                 ra_frame();
                 companion_frame((uint64_t)emu_frames);
                 dp.undrawn++;
+                ft_t3 = ft_every ? now_us() : 0;
                 pace.wait();
+                ft_t4 = now_us(), ft_note(1);
+                if (ft_every && emu_frames % ft_every == 0) ft_line();
                 continue;
             }
             ff_last_draw = t_start;
@@ -2505,7 +2584,9 @@ int run_kms(Emu& emu, const Config& cfg) {
                 else emu.draw_into(dp.map(0, s), dp.map(1, s));
             }
             if (!emu_frames++) start_mark("first frame: start");
+            ft_t1 = ft_every ? now_us() : 0;
             emu.run_frame();
+            ft_t2 = ft_every ? now_us() : 0;
             if (ra_n && emu_frames > 60) {   // (not the load's first frames; a stall isn't a frame's cost)
                 const double w = (now_us() - t_start) / 1000.0;
                 if (w < dp.period_us * 0.003) ra_plain = std::max(w, ra_plain * 0.995);
@@ -2621,7 +2702,10 @@ int run_kms(Emu& emu, const Config& cfg) {
                     }
                 }
             }
+            ft_t3 = ft_every ? now_us() : 0;
             if (!aimed) pace.wait();  // (and the governor's signal: the frames it fell behind)
+            ft_t4 = now_us(), ft_note(0);
+            if (ft_every && emu_frames % ft_every == 0) ft_line();
         }
         if (pl_moves) Log(LogLevel::Info, "[kms] pace phase: the frames' schedule moved %ld times\n", pl_moves);
         run = false;

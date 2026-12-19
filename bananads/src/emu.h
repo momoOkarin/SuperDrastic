@@ -86,6 +86,14 @@ public:
     // renderer can't (melonDS's own 2D renderer draws every frame). Between frames, emulator's thread
     bool set_draw_frame(bool on);
     bool set_lazy_3d(bool on);
+    // kms.ff_render=idle (fast-forward with kms.ff_draw): set_lazy_idle(true) and a frame that draws nothing waits for
+    // nothing at its end; the frontend then draws a frame only while render_idle() (the 2D thread has nothing left:
+    // its first line would ask for the 3D rows during its own frame, as it must), and waits with wait_render()
+    // before a frame that has to be drawn whatever the render threads are doing (a savestate's, a display
+    // capture's). Between frames, emulator's thread
+    bool set_lazy_idle(bool on);
+    bool render_idle() const;
+    void wait_render();
     // a display capture is running or armed: the game reads the frame's lines back into its VRAM, so every frame
     // has to be drawn
     bool capture_pending() const;
