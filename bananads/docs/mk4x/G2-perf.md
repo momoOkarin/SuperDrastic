@@ -1,0 +1,43 @@
+# G2 perf round (branch mk4x/G2-perf, 2026-12-20, not yet run on a device)
+
+Continues G2's handoff (docs of the round live on the pin's tree; the numbers below are g2-a3's). Three changes
+aimed at the remaining cost - the opaque pass's 20 ms; the read-back is already the heap's 0.16 ms - two of them
+from that handoff's own next-steps list:
+
+1. **One draw per key** (`render.gpu3d_sort`, on; `=0` off; next-step (b)): Prepare stable-sorts the opaque
+   polys by RenderKey before GlRender. The key already carries the polyid, the depth-test bit, the alpha-test
+   bits and the texture, so a batch keeps one stencil ref and one depth func; the repeat bits of untextured
+   polys are zeroed so they can't split a batch. g2-a3's ~900 polys drew in hundreds of draws; the count is now
+   in the stats line (`%u draws`). Translucent polys keep DS order (their blending is order-bound) and the
+   stable sort keeps same-key order, so equal-depth ties keep their winner.
+2. **The attribute target only while a final pass reads it** (next-step (c)): edge marking and fog off
+   (DispCnt 0x00A0 clear - Mario Kart DS, Super Mario 64 DS) drops the RGBA8 MRT: a second framebuffer without
+   it and NO_ATTR variants of the clear and render shaders. Saves the attr writes of every pass and the MRT
+   blend bandwidth of the translucent pass.
+3. **Fast-forward releases the rows without drawing**: `GpuRenderer3D::FastForward`, set by the frontend's FF
+   poll through `Emu::gpu3d_ff`. RenderFrame kicks a skip job that marks the chunks done at once; the rows keep
+   the last drawn frame's picture and the emulator's thread never waits the GPU's ~35 ms. This was FF's blocker:
+   at 4x fast-forward the emu thread would have ridden the GPU's frame time and dropped to ~25 fps of emulation.
+   The FF screen shows fewer 3D updates, as kms.ff_draw's frames do; emulation itself is untouched.
+
+The stats line also says `wbuffer %d` now, which answers next-step (d)'s first question (does MKDS use
+W-buffer) from one device run.
+
+## Not run yet - the measurement plan
+
+g2-a3's: mkbench MKDS 4x none with gpu3d=gl and gpu3d_finish=1, `render.gpu3d_sort=0` as the A/B, LOOKED at the
+race grid + translucent item boxes + kart shadows, HG grass and Golden Sun pictures, the tap gate (mktap 4x vs
+tapref-2x), and a 3-minute thermal with FF held (FF throughput target: 2.5-3x emulation speed at 4x, which is
+what GammaOS's melonDS-nano shows on Zelda). Expected signal: opaque well under 10 ms with draws in the tens.
+If it stalls: step (e) (3x) says whether the rest is fill, and that is a driver question - see below.
+
+## The driver A/B (new, from the GammaOS comparison)
+
+GammaOS's melonDS-nano holds 4x at 60 fps on this SoC on Android's libmali (ARM's blob; this repo's own
+shader.c already prefers /usr/lib/mali where a firmware provides it) - not Panfrost. g2-a3's 35 ms of GPU time
+is a Panfrost number; the same binary against libmali is the missing datapoint, and it may be worth 2-4x on
+this workload. BananaOS already swaps drivers per game for the Easy runtimes (Panfrost out, mali_kbase.ko in),
+so the plumbing exists; what is missing is a GL libmali and a kbase built for BananaOS's kernel (the Easy one
+is Vulkan-usecase and kernel-pinned). If the A/B halves the phases, the renderer is right and the driver is the
+project; if not, it is the shaders, and the W-buffer early-Z question and the AFBC scanout carry the rest.
+libmali is a vendor blob - whether BananaOS ships it at all is an owner decision, not a code one.
