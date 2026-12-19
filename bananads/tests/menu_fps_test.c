@@ -2,11 +2,12 @@
  * no card. Until 2026-12-19 it had a card of a fixed length whatever the numbers (118 at a 640-wide panel for
  * "60.0 FPS", 210 with the fast-forward's mark at its far end, 280 with both rates: a 336-pixel black bar on the RG DS
  * Plus's 1024-wide panel); as long as its words from then, until 2026-12-20; nothing around them since (the owner asked
- * for the background and the border transparent). The emulator's number always carries its label ("emu 60.0" where it
- * stood as "60.0 FPS": the owner took the label's absence, in scenes with no second number to put beside it, for a
- * counter that failed). Draws the counter into a panel-sized picture and measures it, at the RG DS Plus's 1024-wide
- * panel and at 640. Needs a TTF font ($BANANADS_MENU_FONT, else DejaVuSans in one of the usual places); exits 77
- * (skipped) without one. */
+ * for the background and the border transparent). Both rates always, "30 FPS  emu 60": the game's own 3D frames a second
+ * when the frontend tells them apart, else the emulator's stands for them (the owner read each missing word as a counter
+ * that failed: "sometimes emu isn't shown" with "60.0 FPS" alone, "fps often isn't shown" with "emu 60.0" alone), every
+ * digit in a cell of the widest (ov_text_cells: the words after a number keep their place as the digits change). Draws
+ * the counter into a panel-sized picture and measures it, at the RG DS Plus's 1024-wide panel and at 640. Needs a TTF
+ * font ($BANANADS_MENU_FONT, else DejaVuSans in one of the usual places); exits 77 (skipped) without one. */
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -92,27 +93,28 @@ static void at_width(int w) {
     printf("at %d wide (a pixel of the 640-wide design is %.2f here; the outline reaches %d px):\n", w, k, o);
     int il, ir, share;
     bmenu_fps_game(-1);
-    bmenu_fps(600, 0);   /* "emu 60.0" */
+    bmenu_fps(600, 0);   /* "60 FPS  emu 60": the game's own rate not told apart, the emulator's stands for it */
     int c = extent(&il, &ir, &share), c0 = c, il0 = il;
     dump("fps");
-    printf("  \"emu 60.0\": drawn to %d, its words from %d to %d; %d%% of the strip changed\n", c, il, ir, share);
+    printf("  \"60 FPS  emu 60\": drawn to %d, its words from %d to %d; %d%% of the strip changed\n", c, il, ir, share);
     expect(c > 0 && il > 0 && ir > il, "drawn");
     expect(c - 1 - ir >= o && c - 1 - ir <= o + 1, "the words end where their outline does: no card after them");
     expect(share < 40, "no card: words alone over the picture");
+    expect(c > S(100), "both rates: more than one number's words (\"emu 60.0\" alone was 100 at 640)");
     bmenu_fps(599, 0);
     c = extent(&il, &ir, &share);
-    printf("  \"emu 59.9\": drawn to %d (%d from \"emu 60.0\")\n", c, c - c0);
-    expect(il == il0 && c - c0 < o + 2 && c0 - c < S(4), "other digits: the words begin where they did, about as long");
+    printf("  \"59 FPS  emu 60\": drawn to %d (%d from \"60 FPS  emu 60\")\n", c, c - c0);
+    expect(il == il0 && c == c0, "other digits: the same length from the same place (each digit at the widest)");
     bmenu_fps(110, 0);
     c = extent(&il, &ir, &share);
-    printf("  \"emu 11.0\": drawn to %d (%d from \"emu 60.0\")\n", c, c - c0);
-    expect(il == il0 && c <= c0 + o + 1 && c0 - c < S(12), "narrow digits: no longer, from the same place");
+    printf("  \"11 FPS  emu 11\": drawn to %d (%d from \"60 FPS  emu 60\")\n", c, c - c0);
+    expect(il >= il0 && il - il0 < S(10) && c <= c0 && c0 - c <= o + 2, "narrow digits: in their cells (their ink inside), as long");
     bmenu_fps(600, 0);
-    bmenu_fps_game(300);   /* "30 FPS  emu 60" */
+    bmenu_fps_game(300);   /* "30 FPS  emu 60": the game's own rate told apart */
     c = extent(&il, &ir, &share);
     dump("fps-emu");
     printf("  \"30 FPS  emu 60\": drawn to %d, its words from %d to %d; %d%% of the strip changed\n", c, il, ir, share);
-    expect(il - il0 <= 2 && il0 - il <= 2 && c > c0 + S(30), "both rates: the game's own before the emulator's, from the same place");
+    expect(c == c0 && il - il0 <= 2 && il0 - il <= 2, "the game's own rate told apart: the same places");
     expect(share < 40, "no card with both rates either");
     expect(c < S(188), "shorter than the fixed 188 it was");
     bmenu_fps_game(297);   /* 29.7: "30 FPS  emu 60" all the same (the game's own rate in whole frames) */
@@ -122,17 +124,17 @@ static void at_width(int w) {
     expect(c_low == c && c_high == c, "the game's own 29.7 and 30.3: \"30 FPS\", the same words");
     bmenu_fps_game(300);
     bmenu_fps_game(-1);
-    bmenu_fps(1519, 3);   /* "emu 151.9" and ">> 3x" */
+    bmenu_fps(1519, 3);   /* "152 FPS  emu 152" and ">> 3x" */
     c = extent(&il, &ir, &share);
     dump("fps-ff");
-    printf("  \"emu 151.9  >> 3x\": drawn to %d, the accent words end at %d\n", c, ir);
+    printf("  \"152 FPS  emu 152  >> 3x\": drawn to %d, the accent words end at %d\n", c, ir);
     expect(c - 1 - ir >= S(14) + S(20), "the fast-forward's mark after a gap, not at a fixed far end");
     expect(c < S(210), "shorter than the fixed 210 it was");
     expect(share < 40, "no card with the mark");
-    bmenu_fps(600, 99);   /* "emu 60.0  >> Max" */
+    bmenu_fps(600, 99);   /* "60 FPS  emu 60  >> Max" */
     c = extent(&il, &ir, &share);
-    printf("  \"emu 60.0  >> Max\": drawn to %d\n", c);
-    expect(c > c0 && c < S(210), "\"Max\" too");
+    printf("  \"60 FPS  emu 60  >> Max\": drawn to %d\n", c);
+    expect(c > c0 && c < S(280), "\"Max\" too");
     bmenu_fps_game(300);
     c = extent(&il, &ir, &share);
     printf("  \"30 FPS  emu 60  >> Max\": drawn to %d\n", c);

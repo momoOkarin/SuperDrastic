@@ -1487,21 +1487,21 @@ static void ov_draw_level(canvas *c) {   /* the pill's own picture: c is exactly
         fill(c, sx, cy - S(8), ex, cy + S(8), i < (ov_pct + 5) / 10 ? C_CYAN : C_LINE, 1.0f);
     }
 }
-/* the counter's words: the emulator's frames a second, its label always there ("emu 60.0"; until 2026-12-20 it stood
- * alone as "60.0 FPS", and the owner took its missing label for a counter that failed: it depends on the scene whether
- * there is a second number to put it beside); before it, when the game draws 3D and runs slower than the emulator (a
- * heavy scene: the DS's frames come every other one; Pokémon White's map: a 3D frame every other DS frame), the game's
- * own rate in whole frames (it moves by tenths from one two-second reading to the next: 29.8 to 30.3 over a game at 30),
- * the emulator's beside it in whole frames too; and the fast-forward's mark, empty when it is off */
+/* the counter's words: both rates always, "30 FPS  emu 60". The game's own 3D frames a second when the frontend tells
+ * it apart (a heavy scene: the DS's frames come every other one; Pokémon White's map: a 3D frame every other DS frame),
+ * in whole frames (it moves by tenths from one two-second reading to the next: 29.8 to 30.3 over a game at 30); else
+ * the emulator's rate stands for the game's ("60 FPS  emu 60": no 3D, or 3D at the emulator's rate). And the
+ * emulator's, whole frames too, with the fast-forward's mark, empty when it is off. (Until 2026-12-19 one number alone,
+ * "60.0 FPS", or both when the game's was 1.5 frames below the emulator's; on 2026-12-20 "emu 60.0" alone: the owner
+ * read each missing word as a counter that failed, "sometimes emu isn't shown", then "fps often isn't shown".) */
 static void ov_fps_text(char *t, int tn, char *f, int fn) {
-    if (of_game >= 0 && of_val - of_game >= 15)
-        snprintf(t, tn, "%d FPS  emu %d", (of_game + 5) / 10, (of_val + 5) / 10);
-    else snprintf(t, tn, "emu %d.%d", of_val / 10, of_val % 10);
+    const int game = of_game >= 0 ? of_game : of_val;
+    snprintf(t, tn, "%d FPS  emu %d", (game + 5) / 10, (of_val + 5) / 10);
     f[0] = 0;
     if (of_ff) { if (of_ff == 99) snprintf(f, fn, ">> Max"); else snprintf(f, fn, ">> %dx", of_ff); }
 }
-/* its width at px, each digit at the font's widest: the card keeps its length as the numbers change */
-static float ov_fps_w(const char *t, float px) {
+/* the font's widest digit (the menu font's, the counter's) */
+static int ov_fps_widest(void) {
     static int widest;
     if (!widest) {
         widest = '0';
@@ -1510,6 +1510,48 @@ static float ov_fps_w(const char *t, float px) {
             if (adv > a) { a = adv; widest = d; }
         }
     }
+    return widest;
+}
+/* the counter's words drawn with every digit in a cell of the font's widest, the digit's own glyph centred in it
+ * (text_raw's loop, a glyph's advance and kernings taken for the widest digit where there is a digit): the words after
+ * a number keep their place as the digits change, and the words are as long as ov_fps_w says */
+static void ov_text_cells(canvas *c, font *F, const char *t, float x, float base, float px, uint32_t rgb, float maxw) {
+    if (!F->ok || !*t) return;
+    (void)maxw;
+    const int widest = ov_fps_widest();
+    const float sc = stbtt_ScaleForPixelHeight(&F->f, px);
+    float pen = x;
+    const int bl = (int)lroundf(base);
+    static unsigned char gb[256 * 256];
+    int prevk = 0;
+    for (const char *s = t; *s; ) {
+        const int cp = utf8_next(&s);
+        const int k = cp >= '0' && cp <= '9' ? widest : cp;
+        if (prevk) pen += stbtt_GetCodepointKernAdvance(&F->f, prevk, k) * sc;
+        int adv, lsb; stbtt_GetCodepointHMetrics(&F->f, k, &adv, &lsb);
+        float shift = 0;
+        if (k != cp) { int a, l; stbtt_GetCodepointHMetrics(&F->f, cp, &a, &l); shift = (adv - a) * sc * 0.5f; }
+        int x0, y0, x1, y1;
+        const float at = pen + shift, fx = at - floorf(at);
+        stbtt_GetCodepointBitmapBoxSubpixel(&F->f, cp, sc, sc, fx, 0, &x0, &y0, &x1, &y1);
+        const int gw = x1 - x0, gh = y1 - y0;
+        if (gw > 0 && gh > 0 && gw <= 256 && gh <= 256) {
+            stbtt_MakeCodepointBitmapSubpixel(&F->f, gb, gw, gh, gw, sc, sc, fx, 0, cp);
+            const int ox = (int)floorf(at) + x0, oy = bl + y0;
+            for (int yy = 0; yy < gh; yy++)
+                for (int xx = 0; xx < gw; xx++) {
+                    const int v = gb[yy * gw + xx];
+                    if (v) blendpx(c, ox + xx, oy + yy, rgb, v / 255.0f * text_alpha);
+                }
+        }
+        pen += adv * sc;
+        prevk = k;
+    }
+}
+/* its width at px, each digit at the font's widest (as ov_text_cells draws them): the box keeps its length as the
+ * numbers change */
+static float ov_fps_w(const char *t, float px) {
+    const int widest = ov_fps_widest();
     char u[40]; int i;
     for (i = 0; t[i] && i < (int)sizeof u - 1; i++) u[i] = t[i] >= '0' && t[i] <= '9' ? (char)widest : t[i];
     u[i] = 0;
@@ -1517,14 +1559,15 @@ static float ov_fps_w(const char *t, float px) {
 }
 /* the words with a dark outline a pixel wide (of the 640-wide design), so they read over snow and over a night scene
  * alike: drawn eight times around their place in the shadow's colour at nine tenths, then in their own */
-static void ov_text_outlined(canvas *c, font *F, const char *t, float x, float base, float px, uint32_t rgb, float maxw) {
+typedef void (*ov_text_fn)(canvas *, font *, const char *, float, float, float, uint32_t, float);
+static void ov_text_outlined(canvas *c, font *F, const char *t, float x, float base, float px, uint32_t rgb, float maxw, ov_text_fn draw) {
     const int o = S(1) < 1 ? 1 : S(1);
     text_alpha = 0.9f;
     for (int dy = -o; dy <= o; dy += o)
         for (int dx = -o; dx <= o; dx += o)
-            if (dx || dy) ov_text_raw(c, F, t, x + dx, base + dy, px, C_SHADOW, maxw);
+            if (dx || dy) draw(c, F, t, x + dx, base + dy, px, C_SHADOW, maxw);
     text_alpha = 1.0f;
-    ov_text_raw(c, F, t, x, base, px, rgb, maxw);
+    draw(c, F, t, x, base, px, rgb, maxw);
 }
 static void ov_draw_fps(canvas *c) {   /* the counter's own picture: c is exactly its box */
     /* no card: the words alone over the game's picture (until 2026-12-20 ROCKNIXDS's card, a light border and the
@@ -1532,10 +1575,10 @@ static void ov_draw_fps(canvas *c) {   /* the counter's own picture: c is exactl
     char t[40], f[16];
     ov_fps_text(t, sizeof t, f, sizeof f);
     const float px = (float)S(17), tw = ov_fps_w(t, px);
-    ov_text_outlined(c, &F_MED, t, (float)S(12), (float)S(23), px, C_CYAN, tw + 2);
+    ov_text_outlined(c, &F_MED, t, (float)S(12), (float)S(23), px, C_CYAN, 0, ov_text_cells);
     if (f[0]) {   /* the fast-forward's mark after a gap */
         const float fw = ov_fps_w(f, px);
-        ov_text_outlined(c, &F_MED, f, (float)S(12) + tw + (float)S(14), (float)S(23), px, C_LIGHT, fw + 2);
+        ov_text_outlined(c, &F_MED, f, (float)S(12) + tw + (float)S(14), (float)S(23), px, C_LIGHT, 0, ov_text_cells);
     }
 }
 void bmenu_fps(int fps_x10, int ff) { of_val = fps_x10; of_ff = ff; }
