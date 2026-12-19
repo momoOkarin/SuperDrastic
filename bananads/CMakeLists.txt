@@ -320,6 +320,11 @@ add_executable(bananads-ffdraw-test tests/ffdraw_test.cpp)
 target_include_directories(bananads-ffdraw-test PRIVATE src)
 add_test(NAME ffdraw COMMAND bananads-ffdraw-test)
 
+# The FPS counter's reading (src/ratefit.h).
+add_executable(bananads-ratefit-test tests/ratefit_test.cpp)
+target_include_directories(bananads-ratefit-test PRIVATE src)
+add_test(NAME ratefit COMMAND bananads-ratefit-test)
+
 # The companion overlay's presenter against a painter made with bovl.c (tests/compoverlay_test.cpp).
 add_executable(bananads-compoverlay-test tests/compoverlay_test.cpp src/compoverlay.cpp src/third_party/bcomp/bovl.c)
 target_include_directories(bananads-compoverlay-test PRIVATE src)
