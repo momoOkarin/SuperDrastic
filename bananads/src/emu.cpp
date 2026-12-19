@@ -1566,10 +1566,35 @@ bool Emu::set_lazy_3d(bool on) {
 #endif
 }
 
+bool Emu::set_lazy_idle(bool on) {
+#if defined(BANANADS_2D)
+    if (!banana_) return false;
+    banana_->SetLazyIdle(on);
+    return true;
+#else
+    (void)on;
+    return false;
+#endif
+}
+
+bool Emu::render_idle() const {
+#ifdef BANANADS_2D
+    return banana_ && banana_->RenderIdle();
+#else
+    return true;
+#endif
+}
+
+void Emu::wait_render() {
+#ifdef BANANADS_2D
+    if (banana_) banana_->WaitRender();
+#endif
+}
+
 bool Emu::capture_pending() const {
     // (CaptureEnable is set from CaptureCnt's bit 31 at VCount 0 and cleared at 192: the bit covers a frame that
     // is about to start capturing)
-    return nds_ && (nds_->GPU.CaptureEnable || (nds_->GPU.CaptureCnt & (1u << 31)));
+    return nds_ && (nds_->GPU.CaptureEnable || (nds_->GPU.CaptureCnt & (1u << 31u)));
 }
 
 bool Emu::frame_fence(uint32_t& fence) const {

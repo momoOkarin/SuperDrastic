@@ -81,6 +81,17 @@ public:
     void SetKickBatch(u32 jobs) { KickBatch = jobs < 1 ? 1 : jobs > NumJobs ? NumJobs : jobs; }
     bool FrameFence(u32& fence) const { fence = FenceCur; return LazyFrames && Thread2D; }
     void WaitFence(u32 fence) const;  // any thread: until the 2D thread has drawn the jobs before `fence`
+    // kms.ff_render=idle (fast-forward with kms.ff_draw): a frame that drew nothing waits for nothing at its end.
+    // Before, it waited there for the frame before's jobs (render.2d_lazy's one frame of slack), and at 4x in
+    // fast-forward the drawn frame before it is still being rasterized then: the emulator's thread sat out every
+    // second frame. The frontend draws a frame only when the 2D thread has nothing left (RenderIdle), which keeps
+    // the rule where it matters: a drawn frame's first line asks for its 3D rows while its own frame runs. A frame
+    // that is drawn still waits at its end for the frame before, as before
+    void SetLazyIdle(bool on) { LazyIdle = on; }
+    // (idle: the last drawn frame's jobs are all drawn. The sprite-line job each undrawn frame still hands over, for
+    // the next drawn frame's first line, may sit in the ring: it reads no 3D rows and is drawn before that frame's jobs)
+    bool RenderIdle() const { return !Thread2D || (s32)(TailP->load(std::memory_order_acquire) - IdleFence) >= 0; }
+    void WaitRender();   // until the 2D thread has drawn every job handed to it so far
 
     // render.2d_ring=split: the counters the two threads write each job on cache lines of their own (Head on one,
     // Tail and LogRead on another: shared, they sit on one line with Kicked and the mutex, and each job moves that
@@ -302,8 +313,10 @@ private:
     ProducerLine PLine;
     ConsumerLine CLine;
     bool LazyFrames = false;
+    bool LazyIdle = false;   // kms.ff_render=idle: a frame that drew nothing doesn't wait at its end
     bool DrawFrame = true;   // kms.ff_draw: this frame's lines and sprites are drawn
     u32 FenceCur = 0, FencePrev = 0;  // Head at the last two frames' ends (render.2d_lazy)
+    u32 IdleFence = 0;        // Head at the last drawn frame's end (kms.ff_render=idle's RenderIdle)
     u32 Kicked = 0;             // Head at the last wakeup
     std::mutex M;
     std::condition_variable Wake;
