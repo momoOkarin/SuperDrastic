@@ -107,6 +107,24 @@ int run_headless(Emu& emu, const Config& cfg) {
     std::vector<uint32_t> pic[2];
     const std::string rhash = cfg.str("headless.ram_hash", "");
     FILE* hf = rhash.empty() ? nullptr : fopen(rhash.c_str(), "w");
+    // MELONDS_RAMDUMP="<frame>:<file>[,<frame>:<file>...]": main RAM written after those frames (two runs'
+    // dumps compared find the first divergent byte of a state divergence)
+    std::vector<std::pair<long, std::string>> ramdumps;
+    {
+        const char* rd = getenv("MELONDS_RAMDUMP");
+        if (rd) {
+            const std::string s(rd);
+            size_t p = 0;
+            while (p < s.size()) {
+                size_t e = s.find(',', p);
+                if (e == std::string::npos) e = s.size();
+                size_t c = s.find(':', p);
+                if (c != std::string::npos && c < e)
+                    ramdumps.push_back({strtol(s.substr(p, c - p).c_str(), nullptr, 0), s.substr(c + 1, e - c - 1)});
+                p = e + 1;
+            }
+        }
+    }
     long ra_done = 0;
     double ra_save = 0, ra_load = 0;
     for (; done < frames && !emu.stopped(); done++) {
@@ -134,6 +152,12 @@ int run_headless(Emu& emu, const Config& cfg) {
             for (uint32_t i = 0; i < emu.main_ram_size() / 8; i++) h = (h ^ r[i]) * 1099511628211ULL;
             fprintf(hf, "%ld %016llx\n", done + 1, (unsigned long long)h);
         }
+        for (auto& rd : ramdumps)
+            if (rd.first == done + 1) {
+                FILE* rf = fopen(rd.second.c_str(), "wb");
+                if (rf) { fwrite(emu.main_ram(), 1, emu.main_ram_size(), rf); fclose(rf); }
+                else Log(LogLevel::Error, "[headless] MELONDS_RAMDUMP: can't open %s\n", rd.second.c_str());
+            }
         for (int n; (n = emu.audio(snd.data(), 4096)) > 0;)  // drain it, as a sound device would
             if (af) fwrite(snd.data(), sizeof(int16_t) * 2, n, af);
         if (done + 1 == reload && !(emu.save_state(3) && emu.load_state(3)))
