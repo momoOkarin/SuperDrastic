@@ -1181,6 +1181,9 @@ bool Emu::load_rom(const std::string& path) {
     // core.fast_sqrt: the square root from the host's double sqrt with an exact fix-up, not the bit-serial loop
     // (exact: the same result for every input, checked exhaustively for the 32-bit mode; off this round)
     nds_->FastSqrt = cfg_.flag("core.fast_sqrt", false);
+    // core.fast_adpcm: with core.fast_samples, RunSamples's ADPCM takes the note's start, the loop's wrap and the end
+    // in registers too, the FIFO refill the one call out (exact; off this round)
+    nds_->SPU.SetFastADPCM(cfg_.flag("core.fast_adpcm", false));
 
     RendererSettings rs{};
     rs.ScaleFactor = 1;
