@@ -3,6 +3,35 @@
 Bench: ~/mk4x/tools/mkbench.sh (race.mst Figure-8 grid + kms.input A/steer v1, 40 s, SETTLE 4, user settings + explicit
 scale; MKDS's per-game card setting is 3x). Base build ~/mk4x/obj/base = b4c6c67 + kms.input (mk4x/bench a8941d6).
 
+## G2-perf round (2026-12-20, branch mk4x/G2-perf, no device runs)
+
+Branch = integ cb3cb69 + G2's two commits (2b17937, e7a9eb3) + five of this round (sort, attribute target, FF skip,
+Mesa stderr, the GlShutdown variant-array fix); also merged integ into the branch, and a copy lives on the fork
+github.com/momoOkarin/SuperDrastic (the org repo refused the push: 403).
+
+What it is: G2's g2-a3 numbers (20.6 fps; opaque 20 ms + translucent 13-15 ms) get three aimed changes - same-key
+opaque polys in one draw each (stable sort by RenderKey; the polyid, depth-test bit, alpha-test bits and texture
+ride the key so stencil/depth stay consistent), the RGBA8 attribute target dropped while edge marking and fog are
+off (NO_ATTR shader variants + a plain framebuffer), and fast-forward releasing the 3D rows without drawing (the
+g2 path would otherwise pin the emulator's thread to the GPU's frame time in FF). The stats line says draws and
+wbuffer now, which answers G2's next-step (d) from one run; Mesa's stderr lands in <logdir>/gpu3d-mesa.log.
+
+Verified without a device (new: a host g++ 16.2 -fsyntax-only rig with stub EGL/dma-buf headers):
+- gl3d_backend.cpp, gpu3d_host.cpp, gpu3d_host.h, emu.h, gl3d_shaders.h all pass; **it caught one real bug**
+  (GlShutdown still listed the old scalar shader handles - the variant arrays turned the delete loop's
+  initializer_list into a pointer/scalar mix), fixed as commit 1d61abd.
+- emu.cpp/frontend_kms.cpp not host-checkable (libslirp/DRM headers); their three hunks are the settings line, the
+  renderer pointer and gpu3d_ff, whose body pattern compiles in gpu3d_host.cpp.
+- the v3 patch series (integ..G2-perf, 8 patches) applies with `git am` on a clean integ checkout and the rebuilt
+  tree is identical to the branch's (git diff empty).
+
+First device session on this branch, in order: mkbench MKDS 4x none with gpu3d=gl + gpu3d_finish=1 (phases + draws +
+wbuffer), `render.gpu3d_sort=0` as the A/B, LOOKED (race grid, item boxes, kart shadows), HG grass + Golden Sun
+pictures, mktap 4x vs tapref-2x, then a 180 s run with FF held (target: FF ~2.5-3x emulation speed, the GPU path's
+equivalent of kms.ff_render=idle). If the opaque phase stays over ~10 ms with draws in the tens, the rest is
+Panfrost fill - see the Panfrost-vs-libmali A/B in docs/mk4x/G2-perf.md before writing more GPU code.
+
+
 ## Numbers
 | run | settings | fps | windows < 59 | lost | repeats | emu | gengis(3) | 2d | temp |
 |---|---|---|---|---|---|---|---|---|---|
