@@ -3,6 +3,7 @@
 //   prof.source   auto (task-clock, else timer), task-clock (a perf event: any rate), cycles (the cycle counter, per
 //                 1e9 cycles), timer (a POSIX CPU-time timer: checked at the kernel's tick, so at most CONFIG_HZ)
 //   prof.from     the first frame sampled (e.g. headless.measure_from's); prof.frames: how many (0: to the end)
+//   prof.lr       (aarch64) also the return address of each sample: the report says who called the top symbols
 //   prof.out      the report's file (default: the log); prof.raw: every sampled address with its count and the
 //                 modules' ranges, for resolving offline (addr2line -f -C -e <unstripped binary>)
 //   prof.syms     the binary to read function symbols from (default /proc/self/exe): the unstripped build of this
@@ -32,6 +33,7 @@
 #if defined(__linux__) && (defined(__aarch64__) || defined(__x86_64__))
 #define BANANADS_PROF 1
 #include <cxxabi.h>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <elf.h>
 #include <linux/perf_event.h>
@@ -71,6 +73,10 @@ namespace {
 
 // The samples: written by the handler on the emulator's thread only, read once the timer is gone.
 uintptr_t* g_pcs = nullptr;
+// prof.lr (aarch64): the interrupted function's return address (x30) beside every sample: for a function that calls
+// nothing (memcpy, the lock waits, a JIT stub) it names the caller
+uintptr_t* g_lrs = nullptr;
+std::atomic<bool> g_lr{false};
 uint32_t g_cap = 0;
 std::atomic<uint32_t> g_n{0};
 std::atomic<uint64_t> g_dropped{0}, g_overruns{0};
@@ -89,6 +95,9 @@ void on_sigprof(int, siginfo_t* si, void* ucv) {
     const uint32_t i = g_n.load(std::memory_order_relaxed);
     if (i < g_cap) {
         g_pcs[i] = pc;
+#if defined(__aarch64__)
+        if (g_lr.load(std::memory_order_relaxed)) g_lrs[i] = (uintptr_t)uc->uc_mcontext.regs[30];
+#endif
         g_n.store(i + 1, std::memory_order_release);
     } else {
         g_dropped.fetch_add(1, std::memory_order_relaxed);
@@ -100,6 +109,31 @@ double now_s(clockid_t c) {
     timespec t{};
     clock_gettime(c, &t);
     return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
+}
+
+// the tid of this process's first thread whose name (comm) is `name`, 0: none
+long tid_by_name(const std::string& name) {
+    long found = 0;
+    if (DIR* d = opendir("/proc/self/task")) {
+        while (dirent* e = readdir(d)) {
+            if (e->d_name[0] == '.') continue;
+            char p[96], comm[20] = {};
+            snprintf(p, sizeof(p), "/proc/self/task/%s/comm", e->d_name);
+            if (FILE* f = fopen(p, "r")) {
+                if (fgets(comm, sizeof(comm), f)) {
+                    for (char* c = comm; *c; c++)
+                        if (*c == '\n') *c = 0;
+                }
+                fclose(f);
+            }
+            if (name == comm) {
+                found = atol(e->d_name);
+                break;
+            }
+        }
+        closedir(d);
+    }
+    return found;
 }
 
 struct Sym {
@@ -327,7 +361,8 @@ public:
     explicit ProfilerImpl(const Config& cfg)
         : hz_(cfg.num("prof.hz", 0)), from_(cfg.num("prof.from", 0)), frames_(cfg.num("prof.frames", 0)),
           top_(cfg.num("prof.top", 40)), cap_(cfg.num("prof.samples", 262144)), out_(cfg.str("prof.out", "")),
-          raw_(cfg.str("prof.raw", "")), syms_(cfg.str("prof.syms", "")), pmu_on_(cfg.flag("prof.pmu", true)) {
+          raw_(cfg.str("prof.raw", "")), syms_(cfg.str("prof.syms", "")), pmu_on_(cfg.flag("prof.pmu", true)),
+          lr_on_(cfg.flag("prof.lr", false)), thread_(cfg.str("prof.thread", "emu")) {
         source_ = cfg.str("prof.source", "auto");
     }
     ~ProfilerImpl() override { finish(); }
@@ -363,6 +398,14 @@ private:
         g_pcs = static_cast<uintptr_t*>(calloc(g_cap, sizeof(uintptr_t)));  // touched now, not in the handler
         if (!g_pcs) return;
         memset(g_pcs, 0, (size_t)g_cap * sizeof(uintptr_t));
+        g_lr = false;
+#if defined(__aarch64__)
+        if (lr_on_) {
+            g_lrs = static_cast<uintptr_t*>(calloc(g_cap, sizeof(uintptr_t)));
+            if (g_lrs) memset(g_lrs, 0, (size_t)g_cap * sizeof(uintptr_t));
+            g_lr = g_lrs != nullptr;
+        }
+#endif
         g_n = 0;
         g_dropped = 0;
         g_overruns = 0;
@@ -373,6 +416,18 @@ private:
         sigaction(SIGPROF, &sa, nullptr);
         tid_ = (long)syscall(SYS_gettid);
         if (const long t = g_target_tid.load()) tid_ = t;
+        // prof.thread=<a thread's name> (bananads-2d, bds-gengis, bds-audio, bds-commit: as top -H and /proc name
+        // them): that thread is sampled instead. Its share is of its own CPU time; the frame's figures stay the
+        // emulator's thread's
+        if (!thread_.empty() && thread_ != "emu" && thread_ != "present") {
+            if (const long t = tid_by_name(thread_)) {
+                tid_ = t;
+                named_ = true;
+            } else {
+                Log(LogLevel::Warn, "[prof] prof.thread=%s: no thread of that name yet: the emulator's thread is sampled\n",
+                    thread_.c_str());
+            }
+        }
         cpu0_ = cpu_last_ = now_s(CLOCK_THREAD_CPUTIME_ID);
         wall0_ = wall_last_ = now_s(CLOCK_MONOTONIC);
         first_frame_ = last_frame_ = n;
@@ -499,6 +554,7 @@ private:
         std::unordered_map<std::string, Count> by_sym;
         std::map<std::string, uint64_t> by_mod, by_scope, by_jit;
         std::unordered_map<uintptr_t, uint64_t> by_pc;
+        std::unordered_map<uintptr_t, std::string> pc_name;  // prof.lr: a sample's address as named below
         uint64_t jit = 0;
         std::vector<std::pair<uintptr_t, uint32_t>> sorted;
         sorted.reserve(n);
@@ -538,6 +594,7 @@ private:
                     name = b;
                 }
             }
+            pc_name[pc] = name;
             Count& c = by_sym[name];
             c.n += cnt;
             c.mod = mod;
@@ -553,8 +610,9 @@ private:
             r += line;
         };
         auto pct = [&](uint64_t c) { return n ? 100.0 * (double)c / (double)n : 0.0; };
-        add("# BananaDS prof: the emulator's thread (tid %ld), prof.hz=%ld, frames %ld-%ld, from %s\n", tid_, hz_,
-            first_frame_, last_frame_, used_.c_str());
+        add("# BananaDS prof: %s thread (tid %ld), prof.hz=%ld, frames %ld-%ld, from %s%s\n", named_ ? thread_.c_str() : "the emulator's",
+            tid_, hz_, first_frame_, last_frame_, used_.c_str(),
+            named_ ? "; the CPU time and the frames are the emulator's thread's, the samples this thread's" : "");
         add("# %u samples (%.0f a second of its CPU time; %" PRIu64 " dropped, %" PRIu64
             " timer overruns); %.2f s CPU in %.2f s (%.0f%% busy), %.1f fps\n",
             n, cpu > 0 ? n / cpu : 0.0, g_dropped.load(), g_overruns.load(), cpu, wall,
@@ -615,6 +673,48 @@ private:
                     by_sym[v[i].first].mod.c_str(), v[i].first.c_str());
             }
         }
+        if (g_lr.load(std::memory_order_relaxed)) {
+            // prof.lr: of the top symbols, who called them (the return address x30 names the caller of a function
+            // that calls nothing itself: a libc routine, a lock wait, a JIT stub)
+            auto where = [&](uintptr_t a) {
+                const Module* m = nullptr;
+                for (const Module& mm : mods)
+                    if (a >= mm.lo && a < mm.hi) { m = &mm; break; }
+                if (!m) {
+                    auto it = jitmap.upper_bound(a);
+                    if (it != jitmap.begin() && a < std::prev(it)->first + std::prev(it)->second.first)
+                        return std::prev(it)->second.second;
+                    return std::string("[JIT code]");
+                }
+                if (m->main) {
+                    if (const Sym* s = elf.find(a - m->bias)) return demangle(s->name);
+                } else {
+                    Dl_info di{};
+                    if (dladdr((void*)a, &di) && di.dli_sname) return demangle(di.dli_sname);
+                }
+                char b[160];
+                snprintf(b, sizeof(b), "%s+0x%" PRIxPTR, m->name.c_str(), a - m->bias);
+                return std::string(b);
+            };
+            std::unordered_map<std::string, std::map<std::string, uint64_t>> callers;
+            for (uint32_t i = 0; i < n; i++) {
+                const auto it = pc_name.find(g_pcs[i]);
+                if (it != pc_name.end()) callers[it->second][where(g_lrs[i])]++;
+            }
+            std::vector<std::pair<std::string, uint64_t>> v;
+            for (const auto& [k, c] : by_sym) v.push_back({k, c.n});
+            std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+            r += "\n## callers (prof.lr: the return address's symbol) of the top 25 symbols\n";
+            for (size_t i = 0; i < v.size() && i < 25; i++) {
+                std::vector<std::pair<std::string, uint64_t>> w;
+                uint64_t all = 0;
+                for (const auto& [k, c] : callers[v[i].first]) w.push_back({k, c}), all += c;
+                std::sort(w.begin(), w.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+                add("%6.2f%%  %.200s\n", pct(v[i].second), v[i].first.c_str());
+                for (size_t j = 0; j < w.size() && j < 6; j++)
+                    add("        %5.1f%% of it  %.260s\n", all ? 100.0 * (double)w[j].second / (double)all : 0.0, w[j].first.c_str());
+            }
+        }
         {
             std::map<std::string, uint64_t> by_area;
             for (const auto& [k, c] : by_sym) by_area[area_of(k, c.mod)] += c.n;
@@ -669,11 +769,17 @@ private:
         }
         free(g_pcs);
         g_pcs = nullptr;
+        g_lr = false;
+        free(g_lrs);
+        g_lrs = nullptr;
         g_cap = 0;
         g_taken = false;
     }
 
     long hz_, from_, frames_, top_, cap_;
+    bool lr_on_;
+    std::string thread_;
+    bool named_ = false;  // prof.thread=<name>: the report's shares are that thread's
     std::string out_, raw_, syms_;
     bool pmu_on_;
     Pmu pmu_;
