@@ -28,14 +28,18 @@ uniform uvec4 uColor;
 uniform uint uOpaquePolyID;
 uniform uint uFogFlag;
 layout(location = 0) out vec4 oColor;
+#ifndef NO_ATTR
 layout(location = 1) out vec4 oAttr;
+#endif
 void main()
 {
     oColor = vec4(uColor).rgba / 31.0;
+#ifndef NO_ATTR
     oAttr.r = float(uOpaquePolyID) / 63.0;
     oAttr.g = 0.0;
     oAttr.b = float(uFogFlag);
     oAttr.a = 1.0;
+#endif
 }
 )";
 
@@ -56,7 +60,9 @@ uniform vec2 uClearBitmapOffset;
 uniform uint uOpaquePolyID;
 in vec2 fTexcoord;
 layout(location = 0) out vec4 oColor;
+#ifndef NO_ATTR
 layout(location = 1) out vec4 oAttr;
+#endif
 void main()
 {
     vec2 pos = fTexcoord + uClearBitmapOffset;
@@ -64,10 +70,12 @@ void main()
     uint depth = texture(ClearBitmapDepth, pos).r;
     float fdepth = float(depth & 0xFFFFFFu) / 16777216.0;
     oColor = color;
+#ifndef NO_ATTR
     oAttr.r = float(uOpaquePolyID) / 63.0;
     oAttr.g = 0.0;
     oAttr.b = float(depth >> 24);
     oAttr.a = 1.0;
+#endif
     gl_FragDepth = fdepth;
 }
 )";
@@ -119,7 +127,9 @@ flat in ivec3 fPolygonAttr;
 smooth in float fZ;
 #endif
 layout(location = 0) out vec4 oColor;
+#ifndef NO_ATTR
 layout(location = 1) out vec4 oAttr;
+#endif
 vec4 FinalColor()
 {
     vec4 col;
@@ -170,17 +180,21 @@ void main()
         if (uRenderMode == 0)
         {
             if (col.a < 30.5/31.0) discard;
+#ifndef NO_ATTR
             oAttr.r = float((fPolygonAttr.x >> 24) & 0x3F) / 63.0;
             oAttr.g = 0.0;
             oAttr.b = float((fPolygonAttr.x >> 15) & 0x1);
             oAttr.a = 1.0;
+#endif
         }
         else
         {
             if (col.a < 0.5/31.0) discard;
             if (col.a >= 30.5/31.0) discard;
+#ifndef NO_ATTR
             oAttr.b = 0.0;
             oAttr.a = 1.0;
+#endif
         }
         oColor = col;
     }

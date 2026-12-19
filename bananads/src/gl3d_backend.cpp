@@ -12,6 +12,7 @@
 
 #include <string.h>
 #include <time.h>
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -149,9 +150,9 @@ private:
     u32* SetupVertex(const Polygon* poly, int vid, const Vertex* vtx, u32 vtxattr, u32 texlayer, u32* vptr) const;
     void BuildPolygons(int npolys);
     void SetupPolygonTexture(const RendererPolygon* poly) const;
-    int RenderSinglePolygon(int i) const;
-    int RenderPolygonBatch(int i) const;
-    void UseRenderShader(bool wbuffer);
+    int RenderSinglePolygon(int i);
+    int RenderPolygonBatch(int i);
+    void UseRenderShader(bool wbuffer, bool attr);
     void RenderSceneChunk();
 
     melonDS::GPU3D& G3;
@@ -188,13 +189,16 @@ private:
 
     // GPU thread
     int ScaleFactor = 0, ScreenW = 0, ScreenH = 0;
-    GLuint ClearShaderPlain = 0, ClearShaderBitmap = 0, RenderShader[2] = {}, FinalPassEdgeShader = 0, FinalPassFogShader = 0;
-    GLint ClearUniformLoc[4]{}, ClearBitmapULoc[2]{}, RenderModeULoc = -1;
+    // [0] = the NO_ATTR variant, [1] = the one writing the attribute target (edge marking or fog on)
+    GLuint ClearShaderPlain[2] = {}, ClearShaderBitmap[2] = {}, RenderShader[4] = {}, FinalPassEdgeShader = 0, FinalPassFogShader = 0;
+    GLint ClearUniformLoc[2][4]{}, ClearBitmapULoc[2][2]{}, RenderModeULoc = -1;
     int CurShaderID = -1;
     GLuint ShaderConfigUBO = 0, ClearVertexBufferID = 0, ClearVertexArrayID = 0, ClearBitmapTex[2]{};
     GLuint VertexBufferID = 0, VertexArrayID = 0, IndexBufferID = 0;
     GLuint Samplers[9]{};
-    GLuint ColorBufferTex = 0, DepthBufferTex = 0, AttrBufferTex = 0, MainFramebuffer = 0, FinalFramebuffer = 0;
+    GLuint ColorBufferTex = 0, DepthBufferTex = 0, AttrBufferTex = 0, MainFramebuffer = 0, MainFramebufferPlain = 0, FinalFramebuffer = 0;
+    bool AttrNeeded = true;  // this frame has an attribute target (edge marking or fog on, DispCnt 0x00A0)
+    unsigned Draws = 0;      // glDrawElements calls of the frame (the stats line's)
 };
 
 u32 RecLoader::GenerateTexture(u32 width, u32 height, u32 layers) {
@@ -217,20 +221,24 @@ bool Gl3DBackend::GlInit(int scale) {
     glClearDepthf(1.0);
 
     using namespace gl3dsh;
-    if (!(ClearShaderPlain = Compile(kClearVS, kClearFS, "ClearShaderPlain", "", {{"vPosition", 0}}))) return false;
-    ClearUniformLoc[0] = glGetUniformLocation(ClearShaderPlain, "uColor");
-    ClearUniformLoc[1] = glGetUniformLocation(ClearShaderPlain, "uDepth");
-    ClearUniformLoc[2] = glGetUniformLocation(ClearShaderPlain, "uOpaquePolyID");
-    ClearUniformLoc[3] = glGetUniformLocation(ClearShaderPlain, "uFogFlag");
-    if (!(ClearShaderBitmap = Compile(kClearBitmapVS, kClearBitmapFS, "ClearShaderBitmap", "", {{"vPosition", 0}}))) return false;
-    ClearBitmapULoc[0] = glGetUniformLocation(ClearShaderBitmap, "uClearBitmapOffset");
-    ClearBitmapULoc[1] = glGetUniformLocation(ClearShaderBitmap, "uOpaquePolyID");
-    glUseProgram(ClearShaderBitmap);
-    glUniform1i(glGetUniformLocation(ClearShaderBitmap, "ClearBitmapColor"), 0);
-    glUniform1i(glGetUniformLocation(ClearShaderBitmap, "ClearBitmapDepth"), 1);
+    for (int a = 0; a < 2; a++) {
+        const char* defs = a ? "" : "#define NO_ATTR\n";
+        static const char* cnames[4] = {"uColor", "uDepth", "uOpaquePolyID", "uFogFlag"};
+        if (!(ClearShaderPlain[a] = Compile(kClearVS, kClearFS, a ? "ClearShaderPlain" : "ClearShaderPlainNA", defs, {{"vPosition", 0}}))) return false;
+        for (int u = 0; u < 4; u++) ClearUniformLoc[a][u] = glGetUniformLocation(ClearShaderPlain[a], cnames[u]);
+        if (!(ClearShaderBitmap[a] = Compile(kClearBitmapVS, kClearBitmapFS, a ? "ClearShaderBitmap" : "ClearShaderBitmapNA", defs, {{"vPosition", 0}}))) return false;
+        ClearBitmapULoc[a][0] = glGetUniformLocation(ClearShaderBitmap[a], "uClearBitmapOffset");
+        ClearBitmapULoc[a][1] = glGetUniformLocation(ClearShaderBitmap[a], "uOpaquePolyID");
+        glUseProgram(ClearShaderBitmap[a]);
+        glUniform1i(glGetUniformLocation(ClearShaderBitmap[a], "ClearBitmapColor"), 0);
+        glUniform1i(glGetUniformLocation(ClearShaderBitmap[a], "ClearBitmapDepth"), 1);
+    }
 
-    for (int w = 0; w < 2; w++) {
-        GLuint p = Compile(kRenderVS, kRenderFS, w ? "RenderShaderW" : "RenderShaderZ", w ? "#define WBuffer\n" : "",
+    for (int w = 0; w < 4; w++) {
+        const bool wbuf = w & 1, attr = !(w & 2);
+        std::string defs = wbuf ? "#define WBuffer\n" : "";
+        if (!attr) defs += "#define NO_ATTR\n";
+        GLuint p = Compile(kRenderVS, kRenderFS, wbuf ? "RenderShaderW" : "RenderShaderZ", defs.c_str(),
                            {{"vPosition", 0}, {"vColor", 1}, {"vTexcoord", 2}, {"vPolygonAttr", 3}});
         if (!p) return false;
         glUniformBlockBinding(p, glGetUniformBlockIndex(p, "uConfig"), 0);
@@ -303,6 +311,7 @@ bool Gl3DBackend::GlInit(int scale) {
     ScreenW = 256 * scale;
     ScreenH = 192 * scale;
     glGenFramebuffers(1, &MainFramebuffer);
+    glGenFramebuffers(1, &MainFramebufferPlain);
     glGenFramebuffers(1, &FinalFramebuffer);
     glGenTextures(1, &ColorBufferTex);
     DefaultTexParams(ColorBufferTex);
@@ -324,6 +333,16 @@ bool Gl3DBackend::GlInit(int scale) {
         Platform::Log(Platform::LogLevel::Error, "[gpu3d] main framebuffer incomplete\n");
         return false;
     }
+    // the attribute target exists only while a final pass reads it (edge marking or fog on); without it the
+    // frame saves its writes and its MRT blend bandwidth (Mario Kart DS and Super Mario 64 DS run fogless)
+    glBindFramebuffer(GL_FRAMEBUFFER, MainFramebufferPlain);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, ColorBufferTex, 0);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, DepthBufferTex, 0);
+    glDrawBuffers(1, fbassign);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        Platform::Log(Platform::LogLevel::Error, "[gpu3d] plain framebuffer incomplete\n");
+        return false;
+    }
     glBindFramebuffer(GL_FRAMEBUFFER, FinalFramebuffer);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, ColorBufferTex, 0);
     glDrawBuffers(1, fbassign);
@@ -339,6 +358,7 @@ void Gl3DBackend::GlShutdown() {
         if (t) glDeleteTextures(1, &t);
     Real.clear();
     glDeleteFramebuffers(1, &MainFramebuffer);
+    glDeleteFramebuffers(1, &MainFramebufferPlain);
     glDeleteFramebuffers(1, &FinalFramebuffer);
     glDeleteTextures(1, &ColorBufferTex);
     glDeleteTextures(1, &DepthBufferTex);
@@ -355,8 +375,8 @@ void Gl3DBackend::GlShutdown() {
         if (p) glDeleteProgram(p);
 }
 
-void Gl3DBackend::UseRenderShader(bool wbuffer) {
-    const int flags = (int)wbuffer;
+void Gl3DBackend::UseRenderShader(bool wbuffer, bool attr) {
+    const int flags = (int)wbuffer | (attr ? 0 : 2);
     if (CurShaderID == flags) return;
     glUseProgram(RenderShader[flags]);
     CurShaderID = flags;
@@ -437,7 +457,8 @@ void Gl3DBackend::BuildPolygons(int npolys) {
             curtexpal = texpal;
         }
         rp->TexID = curtexid;
-        rp->TexRepeat = (poly->TexParam >> 16) & 0xF;
+        // the repeat bits of an untextured polygon mean nothing, but they would break same-key batches
+        rp->TexRepeat = TexEnable && ((poly->TexParam >> 26) & 0x7) != 0 ? ((poly->TexParam >> 16) & 0xF) : 0;
         if (poly->Type == 1) {  // line
             rp->PrimType = GL_LINES;
             u32 lastx = 0, lasty = 0;
@@ -514,6 +535,8 @@ bool Gl3DBackend::Prepare(melonDS::GPU3D& g3) {
         ClearBitmapDirty = 0;
     }
     TexEnable = !!(DispCnt & 1);
+    // the attribute target feeds the edge/fog final passes only; with both off it is pure write bandwidth
+    AttrNeeded = (DispCnt & 0x00A0) != 0;
     ClearAttr1 = g3.RenderClearAttr1;
     ClearAttr2 = g3.RenderClearAttr2;
     FogColor = g3.RenderFogColor;
@@ -562,6 +585,16 @@ bool Gl3DBackend::Prepare(melonDS::GPU3D& g3) {
         NumFinalPolys = npolys;
         NumOpaqueFinalPolys = firsttrans;
         BuildPolygons(npolys);
+        // DS order rarely puts two same-key opaque polys side by side (the key holds the polyid, the texture
+        // and the alpha-test bits), so the batches came out per polygon and the GPU ate a draw each. Sorted,
+        // one draw covers a whole key; the stencil ref and the depth test ride the key, so a batch stays
+        // consistent. Translucent polys keep their DS order (their blending is order-bound), and the stable
+        // sort keeps same-key polys' order, so ties at equal depth keep their winner.
+        if (GpuRenderer3D::Sort && NumOpaqueFinalPolys != 0) {
+            const int n = NumOpaqueFinalPolys > 0 ? NumOpaqueFinalPolys : NumFinalPolys;
+            std::stable_sort(PolygonList, PolygonList + n,
+                             [](const RendererPolygon& a, const RendererPolygon& b) { return a.RenderKey < b.RenderKey; });
+        }
     }
     return true;
 }
@@ -575,14 +608,15 @@ void Gl3DBackend::SetupPolygonTexture(const RendererPolygon* poly) const {
     glBindSampler(0, Samplers[ms * 3 + mt]);
 }
 
-int Gl3DBackend::RenderSinglePolygon(int i) const {
+int Gl3DBackend::RenderSinglePolygon(int i) {
     const RendererPolygon* rp = &PolygonList[i];
     SetupPolygonTexture(rp);
     glDrawElements(rp->PrimType, rp->NumIndices, GL_UNSIGNED_SHORT, (void*)(uintptr_t)(rp->IndicesOffset * 2));
+    Draws++;
     return 1;
 }
 
-int Gl3DBackend::RenderPolygonBatch(int i) const {
+int Gl3DBackend::RenderPolygonBatch(int i) {
     const RendererPolygon* rp = &PolygonList[i];
     int numpolys = 0;
     u32 numindices = 0;
@@ -594,6 +628,7 @@ int Gl3DBackend::RenderPolygonBatch(int i) const {
     }
     SetupPolygonTexture(rp);
     glDrawElements(rp->PrimType, numindices, GL_UNSIGNED_SHORT, (void*)(uintptr_t)(rp->IndicesOffset * 2));
+    Draws++;
     return numpolys;
 }
 
@@ -603,8 +638,8 @@ unsigned Gl3DBackend::GlRender() {
         PhLast = NowNs();
         if (GpuRenderer3D::Stats && ++PhN % GpuRenderer3D::Stats == 0) {
             const double n = GpuRenderer3D::Stats * 1e6;
-            Platform::Log(Platform::LogLevel::Info, "[gpu3d] gl phases (glFinish each) ms/frame: uploads %.3f clear %.3f opaque %.3f translucent %.3f final %.3f; %d polys\n",
-                          Ph[0] / n, Ph[1] / n, Ph[2] / n, Ph[3] / n, Ph[4] / n, NumFinalPolys);
+            Platform::Log(Platform::LogLevel::Info, "[gpu3d] gl phases (glFinish each) ms/frame: uploads %.3f clear %.3f opaque %.3f translucent %.3f final %.3f; %d polys, %u draws, wbuffer %d\n",
+                          Ph[0] / n, Ph[1] / n, Ph[2] / n, Ph[3] / n, Ph[4] / n, NumFinalPolys, Draws, (int)WBufferFirst);
             memset(Ph, 0, sizeof Ph);
         }
     }
@@ -639,8 +674,9 @@ unsigned Gl3DBackend::GlRender() {
     }
 
     Phase(0);
+    Draws = 0;
     CurShaderID = -1;
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, MainFramebuffer);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, AttrNeeded ? MainFramebuffer : MainFramebufferPlain);
     glBindBuffer(GL_UNIFORM_BUFFER, ShaderConfigUBO);
     glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(ShaderConfig), &ShaderConfig);
     glBindBufferBase(GL_UNIFORM_BUFFER, 0, ShaderConfigUBO);
@@ -667,24 +703,24 @@ unsigned Gl3DBackend::GlRender() {
     }
 
     if (DispCnt & (1 << 14)) {
-        glUseProgram(ClearShaderBitmap);
+        glUseProgram(ClearShaderBitmap[AttrNeeded]);
         const u32 polyid = (ClearAttr1 >> 24) & 0x3F;
         const u8 xoff = (ClearAttr2 >> 16) & 0xFF, yoff = (ClearAttr2 >> 24) & 0xFF;
-        glUniform2f(ClearBitmapULoc[0], (float)xoff / 256.0f, (float)yoff / 256.0f);
-        glUniform1ui(ClearBitmapULoc[1], polyid);
+        glUniform2f(ClearBitmapULoc[AttrNeeded][0], (float)xoff / 256.0f, (float)yoff / 256.0f);
+        glUniform1ui(ClearBitmapULoc[AttrNeeded][1], polyid);
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, ClearBitmapTex[0]);
         glActiveTexture(GL_TEXTURE1);
         glBindTexture(GL_TEXTURE_2D, ClearBitmapTex[1]);
     } else {
-        glUseProgram(ClearShaderPlain);
+        glUseProgram(ClearShaderPlain[AttrNeeded]);
         const u32 r = ClearAttr1 & 0x1F, g = (ClearAttr1 >> 5) & 0x1F, b = (ClearAttr1 >> 10) & 0x1F;
         const u32 fog = (ClearAttr1 >> 15) & 1, a = (ClearAttr1 >> 16) & 0x1F, polyid = (ClearAttr1 >> 24) & 0x3F;
         const u32 z = ((ClearAttr2 & 0x7FFF) * 0x200) + 0x1FF;
-        glUniform4ui(ClearUniformLoc[0], r, g, b, a);
-        glUniform1ui(ClearUniformLoc[1], z);
-        glUniform1ui(ClearUniformLoc[2], polyid);
-        glUniform1ui(ClearUniformLoc[3], fog);
+        glUniform4ui(ClearUniformLoc[AttrNeeded][0], r, g, b, a);
+        glUniform1ui(ClearUniformLoc[AttrNeeded][1], z);
+        glUniform1ui(ClearUniformLoc[AttrNeeded][2], polyid);
+        glUniform1ui(ClearUniformLoc[AttrNeeded][3], fog);
     }
     glBindBuffer(GL_ARRAY_BUFFER, ClearVertexBufferID);
     glBindVertexArray(ClearVertexArrayID);
@@ -706,7 +742,7 @@ unsigned Gl3DBackend::GlRender() {
 }
 
 void Gl3DBackend::RenderSceneChunk() {
-    UseRenderShader(WBufferFirst);
+    UseRenderShader(WBufferFirst, AttrNeeded);
     const GLboolean fogenable = (DispCnt & (1 << 7)) ? GL_TRUE : GL_FALSE;
 
     // pass 1: opaque pixels
