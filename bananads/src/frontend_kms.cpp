@@ -1792,6 +1792,7 @@ int run_kms(Emu& emu, const Config& cfg) {
         if (pace_display) emu.set_audio_rate(48000.0 * dp.period_us * 1000.0 / 16715180.0);
         Pacer pace(feed, period);
         int touched = -1, ff = 0;
+        if (cfg.flag("kms.ff_on_start", false)) g_ff = g_opts.ff_speed;  // bench/automation: FF from launch
         long emu_frames = 0;
         const std::vector<KmsPress> script = kms_parse_input(cfg.str("kms.input", ""));
         long script_end = 0;
