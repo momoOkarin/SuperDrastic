@@ -52,8 +52,20 @@ using Platform::LogLevel;
 namespace bananads {
 
 int g_emu_core = -1;
+int g_emu_share = 0;
 void sched_off_emu_core() {
     if (g_emu_core < 0) return;
+    if (g_emu_share > 0) {  // sched.emu_share: a Gengis worker may run on the emulator's core while that thread waits
+        char comm[16] = {};
+        pthread_getname_np(pthread_self(), comm, sizeof comm);
+        if (!strcmp(comm, "bds-gengis") || (g_emu_share > 1 && !strcmp(comm, "bananads-2d"))) {
+            cpu_set_t all;
+            CPU_ZERO(&all);
+            for (int k = 0; k < std::min(CPU_SETSIZE, (int)sysconf(_SC_NPROCESSORS_CONF)); k++) CPU_SET(k, &all);
+            sched_setaffinity(0, sizeof all, &all);
+            return;
+        }
+    }
     cpu_set_t rest;
     CPU_ZERO(&rest);
     for (int k = 0; k < std::min(CPU_SETSIZE, (int)sysconf(_SC_NPROCESSORS_CONF)); k++)
@@ -1133,6 +1145,10 @@ bool Emu::load_rom(const std::string& path) {
         GengisRenderer3D::Stats = (int)cfg_.num("render.gengis_stats", 0);
         GengisRenderer3D::HrNeon = (int)cfg_.num("render.gengis_hrneon", -1);
         GengisRenderer3D::Verify = (int)cfg_.num("render.gengis_verify", 0);
+        GengisRenderer3D::Lazy = (int)cfg_.num("render.gengis_lazy", 0);
+        GengisRenderer3D::Units = (int)cfg_.num("render.gengis_units", 1);
+        GengisRenderer3D::KeySkip = (int)cfg_.num("render.gengis_keyskip", 1);
+        GengisRenderer3D::VbWait = (int)cfg_.num("render.gengis_vbwait", -1);
         GengisRenderer3D::TexInval = (int)cfg_.num("render.gengis_texinval", 1);
         GengisRenderer3D::Zva = (int)cfg_.num("render.gengis_zva", 1);
         GengisRenderer3D::Trim = (int)cfg_.num("render.gengis_trim", 1);
@@ -1427,6 +1443,16 @@ void Emu::cpu_regs(int cpu, uint32_t r[17]) const {
     r[16] = a.CPSR;
 }
 
+bool Emu::set_grid4(const unsigned char (*lut)[256]) {
+#ifdef BANANADS_2D
+    if (!banana_ || scale() != 4) return false;
+    banana_->SetGrid4(lut);
+    return true;
+#else
+    (void)lut;
+    return false;
+#endif
+}
 bool Emu::set_lazy_2d(bool on) {
 #ifdef BANANADS_2D
     if (!banana_) return false;

@@ -39,6 +39,10 @@ enum Key : uint32_t {
 // sched.emu_excl: the core the emulator's thread has to itself (-1: none); a thread it starts later moves itself off
 // that core with sched_off_emu_core() (else it would inherit the emulator's one-core mask)
 extern int g_emu_core;
+// sched.emu_share (1: Gengis's workers, 2: + the 2D thread): those threads may use the emulator's core too, the
+// emulator's thread at SCHED_FIFO 1 there so it takes the core back the moment it wakes (its pacing sleep is when
+// the 3D frame it started at line 215 is drawn)
+extern int g_emu_share;
 void sched_off_emu_core();
 
 class Emu {
@@ -79,6 +83,8 @@ public:
     // thread after it returns. frame_fence() right after run_frame(), then wait_frame(fence) (any thread) before
     // reading the pictures drawn into draw_into's buffers; false: nothing to wait for
     bool set_lazy_2d(bool on);
+    // kms.grid_cpu: the LCD grid table for the Banana 2D engine's 4x output (null: off); between frames, emulator's thread
+    bool set_grid4(const unsigned char (*lut)[256]);
     bool frame_fence(uint32_t& fence) const;
     void wait_frame(uint32_t fence) const;
 
