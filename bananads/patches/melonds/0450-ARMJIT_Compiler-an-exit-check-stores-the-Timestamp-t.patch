@@ -1,0 +1,29 @@
+From 7825d83a2d25b1722e8bc29cdfbbdfc0f048ede1 Mon Sep 17 00:00:00 2001
+From: BananaDS <bananads@localhost>
+Date: Sat, 19 Dec 2026 16:00:00 +0000
+Subject: [PATCH 0450] ARMJIT_Compiler: an exit check stores the Timestamp
+ through the register it loaded it from (jit.tsreg)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The check loaded Timestamp and Target through w25 with jit.tsreg on, and stored the updated Timestamp through x16,
+which nothing had set on that path (jit.tsreg exists to not set it): SIGSEGV at the first exit whose check ran, a few
+frames after Pokémon White's resume state loads. The self loop's check already used one register for both.
+---
+ src/ARMJIT_A64/ARMJIT_Compiler.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/ARMJIT_A64/ARMJIT_Compiler.cpp b/src/ARMJIT_A64/ARMJIT_Compiler.cpp
+index 51393f01..8a5c5cc1 100644
+--- a/src/ARMJIT_A64/ARMJIT_Compiler.cpp
++++ b/src/ARMJIT_A64/ARMJIT_Compiler.cpp
+@@ -1337,7 +1337,7 @@ void Compiler::Gen_ExitStubs(int num)
+             SXTW(X1, RCycles);
+             ADD(X17, X17, X1);
+         }
+-        STR(INDEX_UNSIGNED, X17, X16, 0);
++        STR(INDEX_UNSIGNED, X17, tsr, 0);
+         MOVI2R(RCycles, 0);
+         CMP(X17, X0);
+         late = B(CC_HS);

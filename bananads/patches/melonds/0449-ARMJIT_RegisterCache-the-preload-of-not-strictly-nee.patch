@@ -1,0 +1,38 @@
+From dcb269bbe3a5ef8807e0908f33033425ab9f46aa Mon Sep 17 00:00:00 2001
+From: BananaDS <bananads@localhost>
+Date: Sat, 19 Dec 2026 16:00:00 +0000
+Subject: [PATCH 0449] ARMJIT_RegisterCache: the preload of not strictly
+ needed registers counts the reserved register too
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+With jit.tsreg on (w25 holds the Timestamp's address and is kept out of the cache) the second loader in Prepare still
+measured the room left against every native register: with the other fourteen loaded it went on to load one more and
+died with "this is a JIT bug! LoadRegister failed" (Pokémon White from its resume state, a few frames in). The first
+loader already used NativeRegsFree(). Nothing changes while no register is reserved.
+---
+ src/ARMJIT_RegisterCache.h | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/src/ARMJIT_RegisterCache.h b/src/ARMJIT_RegisterCache.h
+index 3df23a47..5476b8ec 100644
+--- a/src/ARMJIT_RegisterCache.h
++++ b/src/ARMJIT_RegisterCache.h
+@@ -202,11 +202,14 @@ public:
+                 LoadRegister(reg, needValueLoaded[reg]);
+         }
+         {
++            // (TSREG: the registers the cache may still hand out, not all it has: with w25 reserved the count
++            // could say one was left when LoadRegister would find none — "this is a JIT bug! LoadRegister failed")
++            const int free = NativeRegsFree();
+             BitSet16 loadedSet(LoadedRegs);
+             BitSet16 loadRegs(instr.Info.NotStrictlyNeeded & futureNeeded & ~LoadedRegs);
+-            if (loadRegs && loadedSet.Count() < NativeRegsAvailable)
++            if (loadRegs && loadedSet.Count() < free)
+             {
+-                int left = NativeRegsAvailable - loadedSet.Count();
++                int left = free - loadedSet.Count();
+                 for (int reg : loadRegs)
+                 {
+                     if (left-- == 0)

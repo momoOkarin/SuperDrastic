@@ -1,0 +1,66 @@
+From ec34172b20f987397d4db98c3b8d270afcb21878 Mon Sep 17 00:00:00 2001
+From: BananaDS <bananads@localhost>
+Date: Sat, 19 Dec 2026 16:00:00 +0000
+Subject: [PATCH 0442] NDS: the square root from the host's sqrt with an
+ exact fix-up (core.fast_sqrt, draft: no issue number yet)
+
+---
+ src/NDS.cpp | 23 +++++++++++++++++++++++
+ src/NDS.h   |  3 +++
+ 2 files changed, 26 insertions(+)
+
+diff --git a/src/NDS.cpp b/src/NDS.cpp
+index 8cd15a86..a2467790 100644
+--- a/src/NDS.cpp
++++ b/src/NDS.cpp
+@@ -19,6 +19,7 @@
+ #include <assert.h>
+ #include <stdio.h>
+ #include <string.h>
++#include <cmath>
+ #include <inttypes.h>
+ #include "NDS.h"
+ #include "ARMJIT_Stats.h"
+@@ -2766,6 +2767,28 @@ void NDS::SqrtDone(u32 param)
+ 
+     SqrtCnt &= ~0x8000;
+ 
++    // (core.fast_sqrt) the same result as the bit-serial loop from the host's double sqrt plus fix-up: sqrt
++    // rounds correctly, so the estimate is within one of the floor (the conversion's rounding included), and the
++    // fix-up loops bring it onto the exact answer wherever it stands (u64 squares: res sits below 2^32, so they
++    // don't wrap). The bit-serial loop's res is a u32: for a 64-bit-mode input at or past 2^62 its partial res
++    // crosses 2^31 and the loop's shifts wrap, so what it gives there is its own, not the floor — the loop stays
++    // for that case (a game's 64-bit sqrt that big hasn't been seen; melonDS's result there is what this build
++    // has been matching). Checked exhaustively for the 32-bit mode and against the bit-serial loop for the
++    // 64-bit one below 2^62 (impl-core.md).
++    if (FastSqrt)
++    {
++        const u64 sqval = (SqrtCnt & 0x0001) ? *(u64*)&SqrtVal[0] : (u64)SqrtVal[0]; // (64bit / 32bit)
++        if (!(SqrtCnt & 0x0001) || sqval < (1ull<<62))
++        {
++            u64 r = (u64)std::sqrt((double)sqval);
++            if (r > 0xFFFFFFFFull) r = 0xFFFFFFFFull; // (2^64 rounded up in the conversion: the answer is below it)
++            while (r * r > sqval) r--;
++            while (r < 0xFFFFFFFFull && (r + 1) * (r + 1) <= sqval) r++;
++            SqrtRes = (u32)r;
++            return;
++        }
++    }
++
+     if (SqrtCnt & 0x0001)
+     {
+         val = *(u64*)&SqrtVal[0];
+diff --git a/src/NDS.h b/src/NDS.h
+index fdb7c206..0cfe4eb1 100644
+--- a/src/NDS.h
++++ b/src/NDS.h
+@@ -752,6 +752,9 @@ public: // TODO: Encapsulate the rest of these members
+     // core.fast_divsched (BananaDS, this round): StartDiv/StartSqrt cancel and reschedule their event as one pass
+     // (the schedule half's steps, the state the same). Off by default.
+     bool FastDivSched = false;
++    // core.fast_sqrt (BananaDS, this round): SqrtDone from the host's double sqrt with an exact fix-up, instead
++    // of the bit-serial loop. The same SqrtRes for every input. Off by default.
++    bool FastSqrt = false;
+     bool WriteDivSqrtBlock(u32 addr, const u64* data, u32 num) noexcept
+     {
+         const u32 last = addr + (num - 1) * 4;

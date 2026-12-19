@@ -1,0 +1,25 @@
+From a61859e90082acef865c3d7da025f3bccf551022 Mon Sep 17 00:00:00 2001
+From: BananaDS <bananads@localhost>
+Date: Sat, 19 Dec 2026 16:00:00 +0000
+Subject: [PATCH 0445] jit: the ARMv4 Execute<JIT, true> instantiation,
+ dropped from the tsreg commit's patch
+
+The ARM7's own Execute loop dispatches through ARM_DispatchTs with jit.tsreg
+on (the halted paths that run Execute<JIT> instead of the slice loop's inline
+loop), so it needs the explicit instantiation like the ARMv5's.
+---
+ src/ARM.cpp | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/src/ARM.cpp b/src/ARM.cpp
+index 94da4644..ad46116c 100644
+--- a/src/ARM.cpp
++++ b/src/ARM.cpp
+@@ -969,6 +969,7 @@ template void ARMv4::Execute<CPUExecuteMode::Interpreter>();
+ template void ARMv4::Execute<CPUExecuteMode::InterpreterGDB>();
+ #ifdef JIT_ENABLED
+ template void ARMv4::Execute<CPUExecuteMode::JIT>();
++template void ARMv4::Execute<CPUExecuteMode::JIT, true>();   // (jit.tsreg's dispatch)
+ #endif
+ 
+ void ARMv5::FillPipeline()

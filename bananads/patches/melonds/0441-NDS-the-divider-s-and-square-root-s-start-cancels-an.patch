@@ -1,0 +1,114 @@
+From e5546b26a6ec2b9003e3370c67a9ccc4a5b0594c Mon Sep 17 00:00:00 2001
+From: BananaDS <bananads@localhost>
+Date: Sat, 19 Dec 2026 16:00:00 +0000
+Subject: [PATCH 0441] NDS: the divider's and square root's start cancels
+ and reschedules its event in one pass (core.fast_divsched, draft: no issue
+ number yet)
+
+---
+ src/NDS.cpp | 66 +++++++++++++++++++++++++++++++++++++++++++++++++----
+ src/NDS.h   |  3 +++
+ 2 files changed, 65 insertions(+), 4 deletions(-)
+
+diff --git a/src/NDS.cpp b/src/NDS.cpp
+index e0ba3ab1..8cd15a86 100644
+--- a/src/NDS.cpp
++++ b/src/NDS.cpp
+@@ -2715,11 +2715,44 @@ void NDS::DivDone(u32 param)
+         DivCnt |= 0x4000;
+ }
+ 
++// (core.fast_divsched, NDS::FastDivSched) StartDiv/StartSqrt's CancelEvent+ScheduleEvent in one pass: every
++// parameter write (the JIT's divblock path included) starts the unit again, and the cancel has always just
++// cleared the event's bit, so the schedule half's steps are the whole thing: the timestamp, the list bit (set),
++// and SchedNext — the min becomes the new time, except when the cancelled event held it, where CancelEvent's
++// "to recompute" (0) is what ScheduleEvent's min-check would have left. Final state identical, one walk of the
++// members instead of two.
+ void NDS::StartDiv()
+ {
+-    CancelEvent(Event_Div);
+     DivCnt |= 0x8000;
+-    ScheduleEvent(Event_Div, false, ((DivCnt&0x3)==0) ? 18:34, 0, 0);
++    const s32 delay = ((DivCnt&0x3)==0) ? 18 : 34;
++    if (!FastDivSched)
++    {
++        CancelEvent(Event_Div);
++        ScheduleEvent(Event_Div, false, delay, 0, 0);
++        return;
++    }
++    char* const sb = PinAddress(reinterpret_cast<char*>(&SysTimestamp));
++    const u32 mask = SCHED(sb, SchedListMask);
++    const int curCPU = CurCPU;
++    const u32 shift = ARM9ClockShift;
++    const u64 timestamp = (curCPU == 0) ? ((ARM9Timestamp >> shift) + (u64)delay)
++                                        : (ARM7Timestamp + (u64)delay);
++    SchedEvent& evt = SchedList[Event_Div];
++    if ((mask & (1<<Event_Div)) && evt.Timestamp == SCHED(sb, SchedNext))
++        SCHED(sb, SchedNext) = 0;
++    else if (timestamp < SCHED(sb, SchedNext))
++        SCHED(sb, SchedNext) = timestamp;
++    SCHED(sb, SchedListMask) = mask | (1<<Event_Div);
++    evt.Timestamp = timestamp;
++    evt.FuncID = 0;
++    evt.Param = 0;
++    if (curCPU == 0)
++    {
++        if (timestamp < (ARM9Target >> shift))
++            ARM9Target = (timestamp << shift);
++    }
++    else if (timestamp < ARM7Target)
++        ARM7Target = timestamp;
+ }
+ 
+ // http://stackoverflow.com/questions/1100090/looking-for-an-efficient-integer-square-root-algorithm-for-arm-thumb2
+@@ -2765,9 +2798,34 @@ void NDS::SqrtDone(u32 param)
+ 
+ void NDS::StartSqrt()
+ {
+-    CancelEvent(Event_Sqrt);
+     SqrtCnt |= 0x8000;
+-    ScheduleEvent(Event_Sqrt, false, 13, 0, 0);
++    if (!FastDivSched)
++    {
++        CancelEvent(Event_Sqrt);
++        ScheduleEvent(Event_Sqrt, false, 13, 0, 0);
++        return;
++    }
++    char* const sb = PinAddress(reinterpret_cast<char*>(&SysTimestamp));
++    const u32 mask = SCHED(sb, SchedListMask);
++    const int curCPU = CurCPU;
++    const u32 shift = ARM9ClockShift;
++    const u64 timestamp = (curCPU == 0) ? ((ARM9Timestamp >> shift) + 13) : (ARM7Timestamp + 13);
++    SchedEvent& evt = SchedList[Event_Sqrt];
++    if ((mask & (1<<Event_Sqrt)) && evt.Timestamp == SCHED(sb, SchedNext))
++        SCHED(sb, SchedNext) = 0;
++    else if (timestamp < SCHED(sb, SchedNext))
++        SCHED(sb, SchedNext) = timestamp;
++    SCHED(sb, SchedListMask) = mask | (1<<Event_Sqrt);
++    evt.Timestamp = timestamp;
++    evt.FuncID = 0;
++    evt.Param = 0;
++    if (curCPU == 0)
++    {
++        if (timestamp < (ARM9Target >> shift))
++            ARM9Target = (timestamp << shift);
++    }
++    else if (timestamp < ARM7Target)
++        ARM7Target = timestamp;
+ }
+ 
+ 
+diff --git a/src/NDS.h b/src/NDS.h
+index ac8e83d1..fdb7c206 100644
+--- a/src/NDS.h
++++ b/src/NDS.h
+@@ -749,6 +749,9 @@ public: // TODO: Encapsulate the rest of these members
+         }
+         return false;
+     }
++    // core.fast_divsched (BananaDS, this round): StartDiv/StartSqrt cancel and reschedule their event as one pass
++    // (the schedule half's steps, the state the same). Off by default.
++    bool FastDivSched = false;
+     bool WriteDivSqrtBlock(u32 addr, const u64* data, u32 num) noexcept
+     {
+         const u32 last = addr + (num - 1) * 4;

@@ -1,0 +1,39 @@
+From fd92ed753d9ae5244b7da4c556b7dfa04875697b Mon Sep 17 00:00:00 2001
+From: BananaDS <bananads@localhost>
+Date: Sat, 19 Dec 2026 16:00:00 +0000
+Subject: [PATCH 0448] ARMJIT_Linkage: ARM_DispatchTs sets w25 before the
+ link call
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+x3 (the Timestamp's address) is caller-saved: when an exit was waiting to be linked, melonds_jit_link_pending ran first
+and whatever it left in x3 became w25 — 0 in Pokémon White a few frames after its resume state loads, and the next exit
+check read through it (ldp x17, x0, [x25]: SIGSEGV). x25 is callee-saved and already saved in the frame: set it before the
+call, as x26 is.
+---
+ src/ARMJIT_A64/ARMJIT_Linkage.S | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/src/ARMJIT_A64/ARMJIT_Linkage.S b/src/ARMJIT_A64/ARMJIT_Linkage.S
+index ed47d236..0205233f 100644
+--- a/src/ARMJIT_A64/ARMJIT_Linkage.S
++++ b/src/ARMJIT_A64/ARMJIT_Linkage.S
+@@ -85,6 +85,8 @@ ARM_DispatchTs:
+     stp x27, x28, [sp, #64]
+     stp x29, x30, [sp, #80]
+     mov x26, x2     // the CPU's fast memory base (patch 0040: no entry prologue in the blocks)
++    mov x25, x3     // the Timestamp's address (the loop passes &Timestamp for this CPU): before the link call below,
++                    // x3 being caller-saved (x25 and x26 are callee-saved: both survive it)
+ 
+     // block linking: link the exit that just came back here (its slot in melonds_jit_link) to this block
+ #ifdef __APPLE__
+@@ -106,7 +108,7 @@ ARM_DispatchTs:
+     mov RCPU, x0
+     ldr RCycles, [RCPU, ARM_Cycles_offset]
+     ldr RCPSR, [RCPU, ARM_CPSR_offset]
+-    mov x25, x3     // the Timestamp's address (the loop passes &Timestamp for this CPU)
++                    // (x25 was set above, before the link call)
+ 
+     br x1
+ 

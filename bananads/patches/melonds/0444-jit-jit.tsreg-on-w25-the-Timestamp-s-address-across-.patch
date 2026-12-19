@@ -1,0 +1,475 @@
+From 242a8c6d73834e1f43a7fdde8087a2b3ebb44f77 Mon Sep 17 00:00:00 2001
+From: BananaDS <bananads@localhost>
+Date: Sat, 19 Dec 2026 16:00:00 +0000
+Subject: [PATCH 0444] jit: jit.tsreg on w25, the Timestamp's address across
+ linked blocks (default off)
+
+MELONDS_JIT_TSREG / jit.tsreg: ARM_DispatchTs (the loops' dispatch when it is
+on) sets w25 = the CPU's Timestamp at every return to the loop, so the exit
+checks load and store [w25] instead of materializing the address (MOVP2R, 3
+instructions) at every check: Pokemon White runs ~31k exit checks and ~276
+self-loop checks a frame, -3 instructions each (~-80k host instructions a
+frame, ~1% of the emulation thread); LoopMode's LoopTsReg becomes w25 itself
+(no MOVP2R per loop block). Exact by construction: the address is a per-CPU
+constant; w25 is callee-saved, preserved by every C call, and reserved (the
+register cache never allocates it; jit.pinregs caps at six registers,
+w19-w24). The loops pick the dispatch at RunSlicesJIT's entry (one branch a
+call), so with the setting off the old code path runs throughout, byte for
+byte.
+
+Checked (aarch64 build 'jit', qemu-user, Pokemon White resume scene, 600
+frames): setting off = the baseline build byte for byte (audio + main-RAM
+hashes); setting on = the same two byte for byte again. difftest runs listed
+in notes/perf/impl-jit.md.
+---
+ src/ARM.cpp                        | 15 +++++++---
+ src/ARM.h                          |  5 ++--
+ src/ARMJIT.cpp                     |  6 +++-
+ src/ARMJIT.h                       |  6 ++++
+ src/ARMJIT_A64/ARMJIT_Compiler.cpp | 29 ++++++++++++++-----
+ src/ARMJIT_A64/ARMJIT_Compiler.h   |  9 ++++++
+ src/ARMJIT_A64/ARMJIT_Linkage.S    | 46 ++++++++++++++++++++++++++++++
+ src/ARMJIT_RegisterCache.h         | 13 +++++++--
+ src/NDS.cpp                        | 31 +++++++++++++++-----
+ src/NDS.h                          |  2 ++
+ 10 files changed, 139 insertions(+), 23 deletions(-)
+
+diff --git a/src/ARM.cpp b/src/ARM.cpp
+index 3ee246f1..94da4644 100644
+--- a/src/ARM.cpp
++++ b/src/ARM.cpp
+@@ -668,7 +668,7 @@ void ARM::CheckGdbIncoming()
+     GdbCheckA();
+ }
+ 
+-template <CPUExecuteMode mode>
++template <CPUExecuteMode mode, bool TsReg>
+ void ARMv5::Execute()
+ {
+     if constexpr (mode == CPUExecuteMode::InterpreterGDB)
+@@ -714,7 +714,10 @@ void ARMv5::Execute()
+             if (block)
+             {
+                 JitStatInc(JS_Dispatch9);
+-                ARM_Dispatch(this, block, NDS.JIT.Memory.FastMemStart(0));
++                if constexpr (TsReg)
++                    ARM_DispatchTs(this, block, NDS.JIT.Memory.FastMemStart(0), &NDS.ARM9Timestamp);
++                else
++                    ARM_Dispatch(this, block, NDS.JIT.Memory.FastMemStart(0));
+             }
+             else
+                 NDS.JIT.CompileBlock(this);
+@@ -813,9 +816,10 @@ template void ARMv5::Execute<CPUExecuteMode::Interpreter>();
+ template void ARMv5::Execute<CPUExecuteMode::InterpreterGDB>();
+ #ifdef JIT_ENABLED
+ template void ARMv5::Execute<CPUExecuteMode::JIT>();
++template void ARMv5::Execute<CPUExecuteMode::JIT, true>();   // (jit.tsreg's dispatch)
+ #endif
+ 
+-template <CPUExecuteMode mode>
++template <CPUExecuteMode mode, bool TsReg>
+ void ARMv4::Execute()
+ {
+     if constexpr (mode == CPUExecuteMode::InterpreterGDB)
+@@ -861,7 +865,10 @@ void ARMv4::Execute()
+             if (block)
+             {
+                 JitStatInc(JS_Dispatch7);
+-                ARM_Dispatch(this, block, NDS.JIT.Memory.FastMemStart(1));
++                if constexpr (TsReg)
++                    ARM_DispatchTs(this, block, NDS.JIT.Memory.FastMemStart(1), &NDS.ARM7Timestamp);
++                else
++                    ARM_Dispatch(this, block, NDS.JIT.Memory.FastMemStart(1));
+             }
+             else
+                 NDS.JIT.CompileBlock(this);
+diff --git a/src/ARM.h b/src/ARM.h
+index 5b1a81fd..4e9c81ad 100644
+--- a/src/ARM.h
++++ b/src/ARM.h
+@@ -260,7 +260,8 @@ public:
+     void PrefetchAbort();
+     void DataAbort();
+ 
+-    template <CPUExecuteMode mode>
++    // (TsReg: jit.tsreg, the block loop dispatches through ARM_DispatchTs, keeping w25 = the Timestamp)
++    template <CPUExecuteMode mode, bool TsReg = false>
+     void Execute();
+ 
+     // all code accesses are forced nonseq 32bit
+@@ -405,7 +406,7 @@ public:
+ 
+     void JumpTo(u32 addr, bool restorecpsr = false) override;
+ 
+-    template <CPUExecuteMode mode>
++    template <CPUExecuteMode mode, bool TsReg = false>
+     void Execute();
+ 
+     u16 CodeRead16(u32 addr)
+diff --git a/src/ARMJIT.cpp b/src/ARMJIT.cpp
+index 9906bdac..5d8a505e 100644
+--- a/src/ARMJIT.cpp
++++ b/src/ARMJIT.cpp
+@@ -1103,7 +1103,11 @@ ARMJIT::ARMJIT(melonDS::NDS& nds, std::optional<JITArgs> jit) noexcept :
+         LiteralOptimizations(jit.has_value() ? jit->LiteralOptimizations : false),
+         BranchOptimizations(jit.has_value() ? jit->BranchOptimizations : false),
+         FastMemory((jit.has_value() ? jit->FastMemory : false) && ARMJIT_Memory::IsFastMemSupported())
+-{}
++{
++#if defined(__aarch64__)
++    ExtTsReg = JITCompiler.OptTsReg;   // (TSREG: the loops' dispatch is ARM_DispatchTs then)
++#endif
++}
+ 
+ void ARMJIT::RetireJitBlock(JitBlock* block) noexcept
+ {
+diff --git a/src/ARMJIT.h b/src/ARMJIT.h
+index e49d62f7..cede6309 100644
+--- a/src/ARMJIT.h
++++ b/src/ARMJIT.h
+@@ -101,6 +101,9 @@ public:
+     static void SetMainRAMBlock(bool on) noexcept;
+ 
+     Compiler JITCompiler;
++    // TSREG (jit.tsreg): the AArch64 compiler's OptTsReg (the JIT's loops dispatch through ARM_DispatchTs then,
++    // keeping the Timestamp's address in w25); always false on other architectures
++    bool ExtTsReg = false;
+     // the code region's executable base: fixed once the compiler is built (GetRXBase isn't inline)
+     u8* const JitRXBase = (u8*)JITCompiler.AddEntryOffset(0);
+     std::unordered_map<u32, JitBlock*> JitBlocks9 {};
+@@ -205,6 +208,9 @@ public:
+ // Defined in assembly. fastMem: the CPU's fast memory base (ARMJIT_Memory::FastMemStart); the AArch64 one puts it
+ // in x26 for the block (patch 0040: blocks have no entry prologue setting it)
+ extern "C" void ARM_Dispatch(melonDS::ARM* cpu, melonDS::JitBlockEntry entry, void* fastMem);
++// TSREG (jit.tsreg): the same, and timestamp = the CPU's Timestamp: w25 keeps its address across the turn, so the
++// exit checks never materialize it. The JIT's loops call this only when the setting is on
++extern "C" void ARM_DispatchTs(melonDS::ARM* cpu, melonDS::JitBlockEntry entry, void* fastMem, melonDS::u64* timestamp);
+ #else
+ namespace melonDS
+ {
+diff --git a/src/ARMJIT_A64/ARMJIT_Compiler.cpp b/src/ARMJIT_A64/ARMJIT_Compiler.cpp
+index 0ccf68a8..328a7c39 100644
+--- a/src/ARMJIT_A64/ARMJIT_Compiler.cpp
++++ b/src/ARMJIT_A64/ARMJIT_Compiler.cpp
+@@ -384,6 +384,13 @@ Compiler::Compiler(melonDS::NDS& nds) : Arm64Gen::ARM64XEmitter(), NDS(nds)
+             const char* sc = getenv("MELONDS_JIT_SLICECHAIN");
+             OptSliceChain = OptExitStub && !(sc && *sc == '0');
+         }
++        // TSREG (jit.tsreg): w25 = the Timestamp's address across linked blocks (ARM_DispatchTs, the loops'
++        // dispatch when this is on): the exit checks' MOVP2R goes away (~31k checks a frame). The address is a
++        // per-CPU constant, exact by construction; w25 is callee-saved, reserved below and never allocated.
++        {
++            const char* ts = getenv("MELONDS_JIT_TSREG");
++            OptTsReg = !old && ts && atoi(ts);
++        }
+         OptNoPrologue = OptFastEntry && !getenv("MELONDS_JIT_NOENTRYX26");
+         ReadPinEnv();
+         if (!OptFastEntry)
+@@ -1185,7 +1192,8 @@ void Compiler::Comp_ExitTo(bool known, u32 knownR15, bool thumbAfter, bool store
+             Comp_StatInc(Num ? JS_SelfLoop7 : JS_SelfLoop9);
+         LDR(INDEX_UNSIGNED, W0, RCPU, offsetof(ARM, StopExecution));
+         stop = CBNZ(W0);
+-        ARM64Reg ts = LoopMode && LoopTsReg != INVALID_REG ? LoopTsReg : X16;
++        // (TSREG: w25 holds the Timestamp's address when the block's cache doesn't, as in LoopMode)
++        ARM64Reg ts = LoopMode && LoopTsReg != INVALID_REG ? LoopTsReg : (OptTsReg ? RTsReg : X16);
+         if (ts == X16)
+             MOVP2R(X16, Num ? &NDS.ARM7Timestamp : &NDS.ARM9Timestamp);
+         LDP(INDEX_SIGNED, X17, X0, ts, 0);
+@@ -1308,13 +1316,16 @@ void Compiler::Gen_ExitStubs(int num)
+ 
+     // the shared part: Timestamp += Cycles, Cycles = 0, to *stop/*late when the loop has to take over
+     const u8* stopCont = nullptr;   // (J3 STOPMASK: where the checks go on after the stop test)
++    // TSREG: the Timestamp's address is in w25 (ARM_DispatchTs), no MOVP2R per check
++    const ARM64Reg tsr = OptTsReg ? RTsReg : X16;
+     auto checks = [&](FixupBranch& stop, FixupBranch& late)
+     {
+         LDR(INDEX_UNSIGNED, W0, RCPU, offsetof(ARM, StopExecution));
+         stop = CBNZ(W0);
+         stopCont = (const u8*)GetRXPtr();
+-        MOVP2R(X16, ts);
+-        LDP(INDEX_SIGNED, X17, X0, X16, 0);
++        if (!OptTsReg)
++            MOVP2R(X16, ts);
++        LDP(INDEX_SIGNED, X17, X0, tsr, 0);
+         if (OptExitStub)
+             Write32(0x8B200000 | (28 << 16) | (6 << 13) | (17 << 5) | 17);   // add x17, x17, w28, sxtw
+         else
+@@ -1747,9 +1758,10 @@ bool Compiler::ReadPinEnv()
+     if (e9)
+         m[0] = (u32)strtoul(e9, nullptr, 16) & 0x7FFF;
+     m[1] = e7 ? ((u32)strtoul(e7, nullptr, 16) & 0x7FFF) : m[0];
+-    // at most 7 (w19-w25): the lowest bits win
++    // at most 7 (w19-w25); with TSREG at most 6 (w19-w24: w25 holds the Timestamp's address): the lowest bits win
++    const int maxPins = OptTsReg ? 6 : 7;
+     for (int num = 0; num < 2; num++)
+-        while (__builtin_popcount(m[num]) > 7)
++        while (__builtin_popcount(m[num]) > maxPins)
+             m[num] &= ~(1u << (31 - __builtin_clz(m[num])));
+     const bool changed = m[0] != PinMask[0] || m[1] != PinMask[1];
+     PinMask[0] = m[0];
+@@ -1988,6 +2000,7 @@ JitBlockEntry Compiler::CompileBlock(ARM* cpu, bool thumb, FetchedInstr instrs[]
+     CurCPU = cpu;
+     ConstantCycles = 0;
+     RegCache = RegisterCache<Compiler, ARM64Reg>(this, instrs, instrsCount, true);
++    RegCache.NativeRegsReserved = OptTsReg ? (1u << W25) : 0;   // (TSREG: w25 = the Timestamp's address)
+     for (int reg : BitSet16(PinMask[Num]))
+         RegCache.Pin(reg, PinHome[Num][reg]);
+     CPSRDirty = false;
+@@ -2016,13 +2029,15 @@ JitBlockEntry Compiler::CompileBlock(ARM* cpu, bool thumb, FetchedInstr instrs[]
+         for (int reg : BitSet16(used & 0x7FFF & ~PinMask[Num]))
+             RegCache.LoadRegister(reg, true);
+         RegCache.DirtyRegs = written & 0x7FFF;
+-        // a callee-saved host register left free: the Timestamp's address for the loop's check
++        // a callee-saved host register left free: the Timestamp's address for the loop's check (TSREG: w25 is
++        // reserved, so it is the one picked, and it holds the address already: no MOVP2R)
+         LoopTsReg = INVALID_REG;
+         for (int r = W25; r >= W19 && !LoopNoTs; r--)
+             if (!(RegCache.NativeRegsUsed & (1u << r)))
+             {
+                 LoopTsReg = EncodeRegTo64((ARM64Reg)r);
+-                MOVP2R(LoopTsReg, Num ? &NDS.ARM7Timestamp : &NDS.ARM9Timestamp);
++                if (!(OptTsReg && LoopTsReg == (ARM64Reg)RTsReg))
++                    MOVP2R(LoopTsReg, Num ? &NDS.ARM7Timestamp : &NDS.ARM9Timestamp);
+                 break;
+             }
+         if (Num == 0 && OptCodeStores && !LoopNoCode)
+diff --git a/src/ARMJIT_A64/ARMJIT_Compiler.h b/src/ARMJIT_A64/ARMJIT_Compiler.h
+index f82c2661..0841e5eb 100644
+--- a/src/ARMJIT_A64/ARMJIT_Compiler.h
++++ b/src/ARMJIT_A64/ARMJIT_Compiler.h
+@@ -42,6 +42,10 @@ const Arm64Gen::ARM64Reg RMemBase = Arm64Gen::X26;
+ const Arm64Gen::ARM64Reg RCPSR = Arm64Gen::W27;
+ const Arm64Gen::ARM64Reg RCycles = Arm64Gen::W28;
+ const Arm64Gen::ARM64Reg RCPU = Arm64Gen::X29;
++// TSREG (jit.tsreg): the CPU's Timestamp address, in w25 across linked blocks (ARM_DispatchTs sets it once per
++// turn, so the exit checks use [w25] and never materialize the address). Callee-saved; the register cache
++// reserves it when the setting is on, and the PINREGS masks cap at w19-w24.
++const Arm64Gen::ARM64Reg RTsReg = Arm64Gen::X25;
+ 
+ struct Op2
+ {
+@@ -311,12 +315,17 @@ public:
+     bool OptSelfLoop = true;      // NOSELFLOOP: an exit back to its own block's start does the checks inline
+     bool OptSliceChain = true;    // MELONDS_JIT_SLICECHAIN=0: the ARM9's exits whose slice has ended ask
+                                   // NDS::SliceChain9 whether the slice loop would only keep time, and go on if so
++    bool OptSliceChain7 = false;  // MELONDS_JIT_SLICECHAIN7=1 (off by default): the ARM7's late ways ask
++                                  // NDS::SliceChain7 whether the ARM7's next pass would only run it again
+     const void* SliceChainStub = nullptr;   // (a self loop's late way BLs it: x4/x30 kept round SliceChain9's call)
++    const void* SliceChainStub7 = nullptr;  // (the ARM7's, round SliceChain7's)
+     bool OptNoPrologue = true;    // NOENTRYX26 (patch 0040, the first session's 0024): no FASTENTRY prologue in the
+                                   // blocks: ARM_Dispatch sets x26, and everything else that enters a block comes from
+                                   // a block of the same CPU
+     bool OptLoopRegs = false;     // LOOPREGS=1 (off by default): a block that loops back to its own start keeps the guest registers
+                                   // it uses in host registers round the loop (LoopMode)
++    bool OptTsReg = false;        // TSREG (MELONDS_JIT_TSREG=1, off by default): w25 holds the Timestamp's address
++                                  // across linked blocks (ARM_DispatchTs sets it; the exit checks read [w25])
+     bool LoopNoTs = false, LoopNoSigned = false, LoopNoLazy = false, LoopNoXfer = false;   // (LOOPREGS's parts)
+     bool LoopNoFollow = false;    // MELONDS_JIT_NOLOOPFOLLOW=1: patch 0382 off (no LoopMode with a branch followed when taken)
+     bool LoopNoCode = false;      // MELONDS_JIT_NOLOOPCODE=1: patch 0385 off
+diff --git a/src/ARMJIT_A64/ARMJIT_Linkage.S b/src/ARMJIT_A64/ARMJIT_Linkage.S
+index 5ad13112..ed47d236 100644
+--- a/src/ARMJIT_A64/ARMJIT_Linkage.S
++++ b/src/ARMJIT_A64/ARMJIT_Linkage.S
+@@ -64,6 +64,52 @@ ARM_Dispatch:
+ 
+     br x1
+ 
++// TSREG (jit.tsreg): the same as ARM_Dispatch, and x3 = the CPU's Timestamp: w25 keeps its address across the
++// whole turn (callee-saved, restored by ARM_Ret, and re-set here at every return to the loop), so the exit
++// checks load and store [w25] instead of materializing it (MOVP2R, 3 instructions) at every check. The loops
++// that run blocks call this instead of ARM_Dispatch only when the setting is on; with it off they call
++// ARM_Dispatch, and nothing but this function's existence is added.
++.p2align 4,,15
++
++#ifdef __APPLE__
++.global _ARM_DispatchTs
++_ARM_DispatchTs:
++#else
++.global ARM_DispatchTs
++ARM_DispatchTs:
++#endif
++    stp x19, x20, [sp, #-96]!
++    stp x21, x22, [sp, #16]
++    stp x23, x24, [sp, #32]
++    stp x25, x26, [sp, #48]
++    stp x27, x28, [sp, #64]
++    stp x29, x30, [sp, #80]
++    mov x26, x2     // the CPU's fast memory base (patch 0040: no entry prologue in the blocks)
++
++    // block linking: link the exit that just came back here (its slot in melonds_jit_link) to this block
++#ifdef __APPLE__
++    adrp x2, _melonds_jit_link@PAGE
++    ldr x2, [x2, _melonds_jit_link@PAGEOFF]
++#else
++    adrp x2, melonds_jit_link
++    ldr x2, [x2, :lo12:melonds_jit_link]
++#endif
++    cbz x2, 1f
++    stp x0, x1, [sp, #-16]!       // (x26 is callee-saved: it survives the call)
++#ifdef __APPLE__
++    bl _melonds_jit_link_pending
++#else
++    bl melonds_jit_link_pending
++#endif
++    ldp x0, x1, [sp], #16
++1:
++    mov RCPU, x0
++    ldr RCycles, [RCPU, ARM_Cycles_offset]
++    ldr RCPSR, [RCPU, ARM_CPSR_offset]
++    mov x25, x3     // the Timestamp's address (the loop passes &Timestamp for this CPU)
++
++    br x1
++
+ .p2align 4,,15
+ 
+ #ifdef __APPLE__
+diff --git a/src/ARMJIT_RegisterCache.h b/src/ARMJIT_RegisterCache.h
+index c521a251..3df23a47 100644
+--- a/src/ARMJIT_RegisterCache.h
++++ b/src/ARMJIT_RegisterCache.h
+@@ -84,7 +84,7 @@ public:
+         for (int i = 0; i < NativeRegsAvailable; i++)
+         {
+             Reg nativeReg = NativeRegAllocOrder[i];
+-            if (!(NativeRegsUsed & (1 << nativeReg)))
++            if (!(NativeRegsUsed & (1 << nativeReg)) && !((1u << (int)nativeReg) & NativeRegsReserved))
+             {
+                 Mapping[reg] = nativeReg;
+                 NativeRegsUsed |= 1 << (int)nativeReg;
+@@ -101,6 +101,13 @@ public:
+         abort();
+     }
+ 
++    // (TSREG, melonDS A64: host registers kept out of the cache; 0 otherwise. The A64 JIT reserves w25 when it
++    // holds the Timestamp's address across blocks)
++    int NativeRegsFree() const
++    {
++        return NativeRegsAvailable - __builtin_popcount(NativeRegsReserved);
++    }
++
+     void PutLiteral(int reg, u32 val)
+     {
+         LiteralsLoaded |= (1 << reg);
+@@ -163,11 +170,12 @@ public:
+ 
+         u16 necessaryRegs = ((instr.Info.SrcRegs & PCAllocatableAsSrc) | instr.Info.DstRegs) & ~instr.Info.NotStrictlyNeeded;
+         BitSet16 needToBeLoaded(necessaryRegs & ~LoadedRegs);
++        const int available = NativeRegsFree();
+         if (needToBeLoaded != BitSet16(0))
+         {
+             int neededCount = needToBeLoaded.Count();
+             BitSet16 loadedSet(LoadedRegs);
+-            while (loadedSet.Count() + neededCount > NativeRegsAvailable)
++            while (loadedSet.Count() + neededCount > available)
+             {
+                 int leastReg = -1;
+                 int rank = 1000;
+@@ -220,6 +228,7 @@ public:
+ 
+     u16 LiteralsLoaded = 0;
+     u32 NativeRegsUsed = 0;
++    u32 NativeRegsReserved = 0;   // (melonDS A64 TSREG: w25 when it holds the Timestamp's address; else 0)
+     u16 LoadedRegs = 0;
+     u16 DirtyRegs = 0;
+     u16 PinnedRegs = 0;
+diff --git a/src/NDS.cpp b/src/NDS.cpp
+index a2467790..dadae25c 100644
+--- a/src/NDS.cpp
++++ b/src/NDS.cpp
+@@ -1475,8 +1475,9 @@ u32 JitStubRegion(NDS* nds, u32 num, u32 instrAddr)
+ 
+ extern u8 J3FastIRQ;   // (J3 FASTIRQ, patch 0346; ARM.cpp)
+ 
+-// ARMv5/ARMv4::Execute<JIT>'s block loop and its end, for a CPU that isn't halted (FastLoop)
+-template <u32 num, typename CPU>
++// ARMv5/ARMv4::Execute<JIT>'s block loop and its end, for a CPU that isn't halted (FastLoop). TsReg: jit.tsreg is
++// on, the dispatch keeps the Timestamp's address in w25 (ARM_DispatchTs)
++template <u32 num, typename CPU, bool TsReg = false>
+ [[gnu::always_inline]] static inline void ExecuteJITInline(NDS& nds, CPU& cpu, u64& timestamp, u64& target, u8* const rxBase)
+ {
+     while (timestamp < target)
+@@ -1505,7 +1506,10 @@ template <u32 num, typename CPU>
+         if (entry >> 32 == (instrAddr | num)) [[likely]]
+         {
+             JitStatInc(num ? JS_Dispatch7 : JS_Dispatch9);
+-            ARM_Dispatch(&cpu, (JitBlockEntry)(rxBase + (u32)entry), nds.JIT.Memory.FastMemStart(num));
++            if constexpr (TsReg)
++                ARM_DispatchTs(&cpu, (JitBlockEntry)(rxBase + (u32)entry), nds.JIT.Memory.FastMemStart(num), &timestamp);
++            else
++                ARM_Dispatch(&cpu, (JitBlockEntry)(rxBase + (u32)entry), nds.JIT.Memory.FastMemStart(num));
+         }
+         else
+         {
+@@ -1585,6 +1589,17 @@ template <typename CPU>
+ // takes its time to the target, as Execute does), the timers (FastTimers), GPU3D::Run when the geometry engine is
+ // idle, and RunSystem when no event is due.
+ void NDS::RunSlicesJIT()
++{
++    // (one branch a call: with jit.tsreg the loops dispatch through ARM_DispatchTs, so the setting's off way is
++    // the old code path throughout)
++    if (JIT.ExtTsReg)
++        RunSlicesJITImpl<true>();
++    else
++        RunSlicesJITImpl<false>();
++}
++
++template <bool TsReg>
++void NDS::RunSlicesJITImpl()
+ {
+     // (melonDS's loop condition, Running && GPU.TotalScanlines==0: TotalScanlines changes only in an event, so it
+     // is checked after RunSystem)
+@@ -1615,12 +1630,12 @@ void NDS::RunSlicesJIT()
+                 RunDMAs7Slice();
+             else if (clean || !arm7.Halted)
+             {
+-                ExecuteJITInline<1>(*this, arm7, ARM7Timestamp, ARM7Target, rxBase);
++                ExecuteJITInline<1, ARMv4, TsReg>(*this, arm7, ARM7Timestamp, ARM7Target, rxBase);
+                 if (prefetch)
+                     PrefetchLookup(arm7);
+             }
+             else
+-                arm7.Execute<CPUExecuteMode::JIT>();
++                arm7.Execute<CPUExecuteMode::JIT, TsReg>();
+ 
+             if (ARM7Timestamp >= SCHED(sb, TimerNext[1]))
+                 RunTimers(1);
+@@ -1709,7 +1724,7 @@ void NDS::RunSlicesJIT()
+         }
+         else if (!arm9.Halted) [[likely]]
+         {
+-            ExecuteJITInline<0>(*this, arm9, ARM9Timestamp, ARM9Target, rxBase);
++            ExecuteJITInline<0, ARMv5, TsReg>(*this, arm9, ARM9Timestamp, ARM9Target, rxBase);
+             if (prefetch)
+                 PrefetchLookup(arm9);
+         }
+@@ -1719,7 +1734,7 @@ void NDS::RunSlicesJIT()
+             ARM9Timestamp = ARM9Target;
+         }
+         else
+-            arm9.Execute<CPUExecuteMode::JIT>();
++            arm9.Execute<CPUExecuteMode::JIT, TsReg>();
+ 
+         target = ARM9Timestamp >> ARM9ClockShift;
+ 
+@@ -1789,6 +1804,8 @@ void NDS::RunSlicesJIT()
+             break;
+     }
+ }
++template void NDS::RunSlicesJITImpl<true>();
++template void NDS::RunSlicesJITImpl<false>();
+ 
+ // RunSlicesJIT's DMA paths (the ARM9's / the ARM7's DMAs running: CPUStop_DMA9 / CPUStop_DMA7), as melonDS's loop
+ // runs them
+diff --git a/src/NDS.h b/src/NDS.h
+index 0cfe4eb1..dd6f05a0 100644
+--- a/src/NDS.h
++++ b/src/NDS.h
+@@ -866,6 +866,8 @@ protected:
+     // (noinline, patch 0222: inlined into RunFrame its hot loop was spread among RunFrame's sleep and plain loops;
+     // the DMA paths it reaches only with a DMA running, out of line and cold for the same reason)
+     [[gnu::noinline]] void RunSlicesJIT();
++    // (the body; TsReg: jit.tsreg is on, the loops dispatch through ARM_DispatchTs, keeping w25 = the Timestamp)
++    template <bool TsReg> void RunSlicesJITImpl();
+     [[gnu::noinline, gnu::cold]] void RunDMAs9Slice();
+     [[gnu::noinline, gnu::cold]] void RunDMAs7Slice();
+     void SliceIPC(u32 cpu) noexcept
