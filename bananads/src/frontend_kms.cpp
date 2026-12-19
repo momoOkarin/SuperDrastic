@@ -67,6 +67,7 @@
 #include "Platform.h"
 #include "cpugov.h"
 #include "ffdraw.h"
+#include "ratefit.h"
 #include "ffspeed.h"
 #include "frontend.h"
 #ifdef BANANADS_GENGIS
@@ -333,6 +334,11 @@ struct Display {
     // statistics (kms.stats, the governor)
     std::atomic<long> made{0}, dropped{0}, shown{0};
     std::atomic<long> undrawn{0};   // kms.ff_draw: frames emulated without drawing (fast-forward)
+    // the FPS counter's time axis (ratefit.h): when the last frame counted started. The emulator's thread notes the
+    // frame's start in frame_start and the count is followed by the store, so a reading of the count then the time
+    // belongs to one frame
+    std::atomic<long long> frame_us{0};
+    long long frame_start = 0;
     long repeats = 0;
     long long last_flip = 0;
 
@@ -963,6 +969,7 @@ struct Display {
             state[s] = QUEUED;
             queue.push_back(s);
             made++;
+            frame_us.store(frame_start, std::memory_order_relaxed);   // (after the count: the FPS counter reads both)
             while ((int)queue.size() > depth) {
                 state[queue.front()] = FREE;
                 queue.pop_front();
@@ -1054,7 +1061,27 @@ struct Display {
             }
             if (touched) touched(b->map);
         }
+        // kms.frame_dump=<file>: the top panel's picture with its overlay as it goes to the screen, written once, three
+        // seconds after the first one (XRGB8888, w x h, a row of w pixels a line): to look at what was drawn (tests)
+        if (!dump_path.empty() && b && b->map) {
+            const long long t = now_us();
+            if (!dump_first) dump_first = t;
+            if (t - dump_first >= 3000000) {
+                if (FILE* f = fopen(dump_path.c_str(), "wb")) {
+                    std::vector<uint32_t> row((size_t)b->w);
+                    for (uint32_t y = 0; y < b->h; y++) {
+                        row_to32(*b, y, row.data(), b->w);
+                        fwrite(row.data(), 4, (size_t)b->w, f);
+                    }
+                    fclose(f);
+                    Log(LogLevel::Info, "[kms] frame_dump: %s, %ux%u, written on the presenter's thread\n", dump_path.c_str(), b->w, b->h);
+                } else Log(LogLevel::Warn, "[kms] frame_dump: %s not opened\n", dump_path.c_str());
+                dump_path.clear();
+            }
+        }
     }
+    std::string dump_path;   // kms.frame_dump
+    long long dump_first = 0;
     // kms.commit_thread: the commits made blocking, on a thread of their own at SCHED_FIFO. A nonblocking commit
     // programs the display in a kernel worker (an ordinary-priority kworker): with every core busy at 4x (the Gengis
     // threads, the 2D thread) it ran late, and frames committed up to 5.5 ms before the top panel's vblank were shown
@@ -2163,6 +2190,7 @@ int run_kms(Emu& emu, const Config& cfg) {
     start_mark("alsa");
 #endif
     dp.shot_dir = cfg.str("screenshot.dir", "/data/screenshots");  // F + L2's PNGs (RetroArch's go there too)
+    dp.dump_path = cfg.str("kms.frame_dump", "");
     dp.shot_game = emu.game();
     GovFeed feed;
     feed.scale = emu.scale();
@@ -2591,6 +2619,7 @@ int run_kms(Emu& emu, const Config& cfg) {
                 ra_frame();
                 companion_frame((uint64_t)emu_frames);
                 dp.undrawn++;
+                dp.frame_us.store(t_start, std::memory_order_relaxed);
                 ft_t3 = ft_every ? now_us() : 0;
                 pace.wait();
                 ft_t4 = now_us(), ft_note(1);
@@ -2678,6 +2707,7 @@ int run_kms(Emu& emu, const Config& cfg) {
             const bool fenced = emu.frame_fence(fence);
             feed.frame_time(std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - work0).count());
             dp.ra_now = shown_ahead ? ra_n : 0;
+            dp.frame_start = t_start;
             dp.publish(s, depth, fenced, fence, lowlat || !dp.trace.empty() ? t_start : 0, lowlat && !ff ? aim : 0, aim_slips);
             // kms.lowlat: the next frame aimed at the next deadline, started its measured time (the emulator's + the
             // presenter's, + kms.lowlat_pad_us; at most two refreshes) before it, or at once if that has passed. Never
@@ -2856,7 +2886,12 @@ int run_kms(Emu& emu, const Config& cfg) {
     std::vector<pollfd> pfd;
     long shown_mark = 0, made_mark = 0, drop_mark = 0, rep_mark = 0, undrawn_mark = 0;
     long long since = now_us();
-    long fps_mark = 0, swaps_mark = 0;
+    // the FPS counter's readings (ratefit.h): the emulated frames' and the game's own 3D frames' lines through the
+    // last two seconds, what the two numbers show, and whether the counter was on at the last reading
+    RateFit fps_fit, game_fit;
+    int fps_shown = -1, game_shown = -1, fps_ff = 0, fps_log = 0;
+    bool fps_on = false;
+    long g_prev = emu.swaps3d();
     long long fps_since = since;
     bmenu_fps(-1, 0);
     while (run.load()) {
@@ -3031,17 +3066,55 @@ int run_kms(Emu& emu, const Config& cfg) {
         }
         if (g_quit) break;
 
-        // the FPS counter (kms.fps, or the menu's; always while fast-forwarding): the frames emulated a second, twice
-        // a second
-        if (const long long t = now_us(); t - fps_since >= 500000) {
-            const long m = dp.made.load() + dp.undrawn.load(), g = emu.swaps3d();
-            if (g_opts.fps || g_ff.load()) {
-                bmenu_fps((int)((m - fps_mark) * 10000000LL / (t - fps_since)), g_ff.load());
-                // the game's own frames (#37): with no 3D in this half second, the emulator's rate is the game's
-                bmenu_fps_game(g > swaps_mark ? (int)((g - swaps_mark) * 10000000LL / (t - fps_since)) : -1);
-            } else bmenu_fps(-1, 0);
-            fps_mark = m;
-            swaps_mark = g;
+        // the FPS counter (kms.fps, or the menu's; always while fast-forwarding): the frames emulated a second, and
+        // the game's own 3D frames. Read four times a second; each number is the line through the last two seconds of
+        // readings (ratefit.h), so it stands still while the game does. (Until 2026-12-19 the frames of the last half
+        // second were doubled: 30 of them, a steady 59.999, read 60.0, and 29 or 31, every other reading as the two
+        // clocks drifted past each other, 58.0 and 62.0.) At normal speed the emulator is paced by the panels' refresh
+        // (kms.pace), one DS frame a refresh: its rate is the panels', never above it.
+        if (const long long t = now_us(); t - fps_since >= 250000) {
+            long m = dp.made.load() + dp.undrawn.load(), g = emu.swaps3d();
+            long long tf = dp.frame_us.load();
+            if (long m2; m2 = dp.made.load() + dp.undrawn.load(), m2 != m) {   // (a frame was counted in between: again)
+                m = m2;
+                g = emu.swaps3d();
+                tf = dp.frame_us.load();
+            }
+            const int ff_now = g_ff.load();
+            const bool on = g_opts.fps || ff_now != 0;
+            if (on && (!fps_on || ff_now != fps_ff)) {   // (come on, or fast-forward changed: no line across that)
+                fps_fit.reset(tf, m);
+                game_fit.reset(tf, g);
+                fps_shown = -1;
+                game_shown = -1;
+            }
+            if (on) {
+                fps_fit.add(tf, m);
+                fps_shown = rate_tenths(fps_fit.per_second(), fps_shown);
+                // the game's own frames (#37): with no 3D in this quarter second, the emulator's rate is the game's
+                if (g > g_prev) {
+                    game_fit.add(tf, g);
+                    game_shown = rate_tenths(game_fit.per_second(), game_shown);
+                } else {
+                    game_fit.reset(tf, g);
+                    game_shown = -1;
+                }
+                bmenu_fps(fps_shown, ff_now);
+                bmenu_fps_game(game_shown);
+                if (every > 0 && ++fps_log >= 8) {   // (kms.stats on: what the counter shows, every two seconds)
+                    fps_log = 0;
+                    char own[48];
+                    if (game_shown >= 0) snprintf(own, sizeof own, "the game's own %d.%d", game_shown / 10, game_shown % 10);
+                    else snprintf(own, sizeof own, "no 3D");
+                    Log(LogLevel::Info, "[kms] counter: %s, the emulator's %d.%d FPS%s (the lines through the readings: %.2f and %.2f a second)\n",
+                        own, fps_shown / 10, fps_shown % 10, ff_now ? ", fast-forward on" : "", game_fit.per_second(), fps_fit.per_second());
+                }
+            } else {
+                bmenu_fps(-1, 0);
+            }
+            fps_on = on;
+            fps_ff = ff_now;
+            g_prev = g;
             fps_since = t;
         }
 
