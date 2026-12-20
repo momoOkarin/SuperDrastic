@@ -58,6 +58,36 @@ and ran on the handheld over SSH (logs: g2-perf-patches/device-logs/ next to the
   the FF loop skips most of the 4x 2D work, which is exactly the part that binds. Bringing that patch series
   onto this branch is the next step for the FF target.
 
+## Device matrix results (2026-12-20, Pokémon White pinned scene, floor 800 MHz, FF off)
+
+Pinned scene: the game's own resume + sav copied to an ASCII-path scratch (/data/mk4x/pin/), SAVE_DIR/STATE_DIR
+pointed there, so every run replays the same gameplay frame (the first v2 attempts drifted because each run quit
+into a new resume; also learned: busybox `ls` mangles non-ASCII names to literal `?` through a pipe - capture
+paths with `printf '%s\n' <glob>` instead). UI neutralized with `mount -o bind /dev/null` over the respawn
+targets (chmod is impossible: /usr is a read-only squashfs).
+
+| run (45 s, in-game) | opaque | translucent | clear | draws | polys |
+|---|---|---|---|---|---|
+| sort off, floor 800 | 44.2-44.5 ms | 64.0-64.5 ms | 4.93 | 296-308 | 1018-1020 |
+| sort on, floor 800 | 41.7-43.3 ms | 64.2-64.5 ms | 4.95 | 102-104 | 1018-1020 |
+
+- The sort is real and stable: **draws -66 %** (300 -> 103), but opaque improves only **-4 %** -> the opaque pass
+  is **fragment/fill-bound, not draw-bound** on this Mali at 4x. (b) is answered: batching alone does not reach
+  60 fps at 4x on Panfrost.
+- **`wbuffer 1` confirmed for Pokémon White**: the W depth is the perspective-correct per-pixel W (melonDS's
+  interpolator comment documents the DS's factor-then-linear form; the GL smooth varying of the vertex W is its
+  faithful form), so the per-pixel gl_FragDepth write is **structurally required for exact W-buffer depth** -
+  fixed-function depth can only interpolate z_ndc affinely. Early-Z is therefore unavailable for W-buffer games
+  on GLES **on any driver**, libmali included; the opaque fill floor for W games stands.
+- Translucent is the bigger phase here (64 ms): B/W's UI is translucent-heavy, drawn per polygon in DS order
+  (blending is order-bound), also late-Z (wbuffer). Same structural conclusion.
+- FF Max through the proper numeric path (`kms.ff_speed=99`): FF engages (`fast-forward max`), and the
+  emulation ceiling for this scene is **66-68 fps (1.1x)** - the emulator thread's own 4x 2D + snapshot cost
+  binds FF, exactly the part the 0.8.0.5 draw-skipping rules (kms.ff_render/ff_draw/autoskip, the BananaOS-side
+  patch series) remove. That series is the FF lever, not the GPU.
+- Non-FF (paced): panels and emu hold 60.00/60.00 with 0 dropped - full speed at 4x with the GPU 3D path, for
+  this scene, on this device, from this branch.
+
 ## Not run yet - the measurement plan
 
 g2-a3's: mkbench MKDS 4x none with gpu3d=gl and gpu3d_finish=1 (with `render.gpu3d_mesa_debug=perf` Mesa's
